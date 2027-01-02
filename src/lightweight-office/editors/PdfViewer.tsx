@@ -77,7 +77,11 @@ import { usePdfDocumentSession, type PdfWorkerWarning } from './use-pdf-document
 import { usePdfSave, type PdfExportFormat } from './use-pdf-save'
 import { registerActiveEditorCommands } from '../document-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
-import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
+import {
+  createPdfAgentBatchGate,
+  usePdfBridgeAdapter,
+  type PdfAgentBatchGate,
+} from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfLocateHighlightLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { PdfOutlinePanel } from './PdfOutlinePanel'
 import { PdfPageLinkLayer } from './PdfPageLinkLayer'
@@ -482,14 +486,24 @@ export interface DeferredPdfUserEditTracker {
   attach: () => () => void
 }
 
+export interface DeferredPdfUserEditTrackerOptions {
+  isAgentBatchActive?: () => boolean
+}
+
 export function createDeferredPdfUserEditTracker(
   bridge: DeferredPdfUserEditBridge = documentBridge,
+  options?: DeferredPdfUserEditTrackerOptions,
 ): DeferredPdfUserEditTracker {
   let pending = false
   let flushScheduled = false
+  const isAgentBatchActive = options?.isAgentBatchActive ?? (() => false)
+
+  const canReportImmediately = (): boolean => (
+    !bridge.isAgentMutating() || isAgentBatchActive()
+  )
 
   const flush = (): void => {
-    if (!pending || bridge.isAgentMutating()) return
+    if (!pending || !canReportImmediately()) return
     pending = false
     bridge.markUserEdit()
   }
@@ -508,7 +522,7 @@ export function createDeferredPdfUserEditTracker(
   }
 
   const recordUserEdit = (): void => {
-    if (!bridge.isAgentMutating()) {
+    if (canReportImmediately()) {
       pending = false
       bridge.markUserEdit()
       return
@@ -532,6 +546,31 @@ export function createDeferredPdfUserEditTracker(
   }
 
   return { recordUserEdit, flush, scheduleFlush, reset, hasPendingUserEdit: () => pending, attach }
+}
+
+export function schedulePdfUserMutation(
+  batchGate: PdfAgentBatchGate | null | undefined,
+  mutationQueueRef: React.MutableRefObject<Promise<void>>,
+  run: () => Promise<void>,
+  onError?: (cause: unknown) => void,
+): Promise<void> {
+  let resolveScheduled!: () => void
+  const done = new Promise<void>((resolve) => {
+    resolveScheduled = resolve
+  })
+  const enqueue = () => {
+    const next = mutationQueueRef.current.then(run, run)
+    mutationQueueRef.current = next.catch((cause) => {
+      onError?.(cause)
+    })
+    void mutationQueueRef.current.finally(resolveScheduled)
+  }
+  if (batchGate?.isActive()) {
+    batchGate.runWhenInactive(enqueue)
+  } else {
+    enqueue()
+  }
+  return done
 }
 
 export type PdfViewerEvictionClient = Partial<
@@ -792,9 +831,15 @@ export function PdfViewer({
   const pageBandsRef = useRef<PdfLayoutPageBand[]>([])
   const printControllerRef = useRef<PdfPrintController | null>(null)
   const clientRef = useRef<MuPdfWorkerClient | null>(null)
+  const agentBatchGateRef = useRef<PdfAgentBatchGate | null>(null)
+  if (agentBatchGateRef.current === null) {
+    agentBatchGateRef.current = createPdfAgentBatchGate()
+  }
   const deferredUserEditTrackerRef = useRef<DeferredPdfUserEditTracker | null>(null)
   if (deferredUserEditTrackerRef.current === null) {
-    deferredUserEditTrackerRef.current = createDeferredPdfUserEditTracker()
+    deferredUserEditTrackerRef.current = createDeferredPdfUserEditTracker(documentBridge, {
+      isAgentBatchActive: () => agentBatchGateRef.current?.isActive() ?? false,
+    })
   }
 
   const renderEpochRef = useRef(0)
@@ -1394,6 +1439,7 @@ export function PdfViewer({
       })
     },
     reset(nextFilePath) {
+      agentBatchGateRef.current?.reset()
       deferredUserEditTrackerRef.current?.reset()
       dragDetachRef.current?.()
       dragDetachRef.current = null
@@ -1502,6 +1548,7 @@ export function PdfViewer({
       setFindHasSelectableText(true)
     },
     release() {
+      agentBatchGateRef.current?.reset()
       deferredUserEditTrackerRef.current?.reset()
       clearRenderedPages()
       clearPreviewUrls()
@@ -2015,10 +2062,17 @@ export function PdfViewer({
         if (clientRef.current === client) queuedEditsRef.current--
       }
     }
-    const next = mutationQueueRef.current.then(run, run)
-    mutationQueueRef.current = next.catch(cause => {
-      if (clientRef.current === client) console.error('[PdfViewer] Mutation callback failed:', description, cause)
-    })
+    void schedulePdfUserMutation(
+      agentBatchGateRef.current,
+      mutationQueueRef,
+      () => {
+        if (clientRef.current !== client) return Promise.resolve()
+        return run()
+      },
+      (cause) => {
+        if (clientRef.current === client) console.error('[PdfViewer] Mutation callback failed:', description, cause)
+      },
+    )
   }, [applyMutationResult, setSelectedAnnotationId, showOperationError, syncTextEditState])
 
   const upsertText = useCallback(async (
@@ -3700,7 +3754,9 @@ export function PdfViewer({
 
   usePdfBridgeAdapter({
     filePath, pages, canAnnotate, canEdit, canCopy, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
-    queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
+    queuedEditsRef, mutationQueueRef, agentBatchGate: agentBatchGateRef.current,
+    onAgentBatchStart: () => deferredUserEditTrackerRef.current?.flush(),
+    bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
     renderTargetsRef, refreshTextLayer: invalidateAndRefreshTextLayer,
     setTextLayerVersion, setRenderDispatchTick, applyMutationResult, setDirty,
     onJournalState: handleSaveJournalState, eligibleFontFaces,
@@ -3805,6 +3861,7 @@ export function PdfViewer({
     return () => {
       detach()
       tracker.reset()
+      agentBatchGateRef.current?.reset()
     }
   }, [filePath, reloadToken])
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import React from 'react'
 import { documentBridge } from '../src/lightweight-office/agent/document-bridge'
 import {
+  createPdfAgentBatchGate,
   createPdfBridgeAdapter,
   usePdfBridgeAdapter,
   type UsePdfBridgeAdapterOptions,
@@ -280,10 +281,38 @@ async function testInsertTextRollbackOnClientSwitch(): Promise<void> {
   }
 }
 
+async function testUnmountReleasesActiveAgentBatchGate(): Promise<void> {
+  documentBridge.clear()
+  const harness = createHookHarness()
+  const batchGate = createPdfAgentBatchGate()
+  const fixture = createOptionsFixture({ filePath: 'gate-cleanup.pdf', pageCount: 1, canAnnotate: true })
+  const options: UsePdfBridgeAdapterOptions = {
+    ...fixture.options,
+    agentBatchGate: batchGate,
+  }
+  harness.render(() => usePdfBridgeAdapter(options))
+  const adapter = documentBridge.getState().pdfAdapter
+  assert.ok(adapter)
+
+  await adapter.beginBatch!()
+  assert.equal(batchGate.isActive(), true)
+  let drained = false
+  batchGate.runWhenInactive(() => {
+    drained = true
+  })
+  assert.equal(drained, false)
+
+  harness.unmount()
+  assert.equal(batchGate.isActive(), false)
+  assert.equal(drained, true)
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await testCase08BatchEditsRollbackAcrossPageCountGrowth()
   await testUsePdfBridgeAdapterLifecycleEdgeCases()
   await testInsertTextRollbackOnClientSwitch()
+  await testUnmountReleasesActiveAgentBatchGate()
   console.log('pdf-bridge-adapter-reregister-rollback: all tests passed')
 }
 
