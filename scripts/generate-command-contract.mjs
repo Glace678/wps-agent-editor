@@ -216,6 +216,13 @@ export function extractRustCommandParams(rustSource, fnName) {
   }
 }
 
+const COMMAND_NAME_LITERAL_RE = /^(?:'([a-z][a-z0-9_]*)'|"([a-z][a-z0-9_]*)"|`([a-z][a-z0-9_]*)`)$/
+
+function extractCommandNameLiteral(expr) {
+  const match = COMMAND_NAME_LITERAL_RE.exec(expr)
+  return match ? (match[1] ?? match[2] ?? match[3]) : null
+}
+
 function parseCommandSymbolMap(mappingSource) {
   const clean = stripComments(mappingSource)
   const exportMatch = /export\s+const\s+DESKTOP_COMMANDS\s*=\s*\{/.exec(clean)
@@ -241,15 +248,15 @@ function parseCommandSymbolMap(mappingSource) {
         if (mColon < 0) continue
         const memberKey = mTrimmed.slice(0, mColon).trim().replace(/^['"`]|['"`]$/g, '')
         const mVal = mTrimmed.slice(mColon + 1).trim()
-        const strMatch = /^(?:'([a-z][a-z0-9_]*)'|"([a-z][a-z0-9_]*)"|`([a-z][a-z0-9_]*)`)$/.exec(mVal)
-        if (strMatch) {
-          map.set(`DESKTOP_COMMANDS.${groupKey}.${memberKey}`, strMatch[1] ?? strMatch[2] ?? strMatch[3])
+        const commandName = extractCommandNameLiteral(mVal)
+        if (commandName) {
+          map.set(`DESKTOP_COMMANDS.${groupKey}.${memberKey}`, commandName)
         }
       }
     } else {
-      const strMatch = /^(?:'([a-z][a-z0-9_]*)'|"([a-z][a-z0-9_]*)"|`([a-z][a-z0-9_]*)`)$/.exec(value)
-      if (strMatch) {
-        map.set(`DESKTOP_COMMANDS.${groupKey}`, strMatch[1] ?? strMatch[2] ?? strMatch[3])
+      const commandName = extractCommandNameLiteral(value)
+      if (commandName) {
+        map.set(`DESKTOP_COMMANDS.${groupKey}`, commandName)
       }
     }
   }
@@ -276,8 +283,6 @@ function extractObjectLiteralKeys(objectExpr) {
     if (colon >= 0) {
       const key = trimmed.slice(0, colon).trim().replace(/^['"`]|['"`]$/g, '')
       keys.push(key)
-    } else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(trimmed)) {
-      keys.push(trimmed)
     } else {
       keys.push(trimmed)
     }
@@ -339,8 +344,7 @@ export function extractFrontendInvokeCalls(desktopSource, symbolMap) {
     const cmdArg = args[0] ?? ''
     let command = symbolMap.get(cmdArg)
     if (!command) {
-      const literalMatch = /^(?:'([a-z][a-z0-9_]*)'|"([a-z][a-z0-9_]*)"|`([a-z][a-z0-9_]*)`)$/.exec(cmdArg)
-      if (literalMatch) command = literalMatch[1] ?? literalMatch[2] ?? literalMatch[3]
+      command = extractCommandNameLiteral(cmdArg)
     }
     if (!command) continue
 
@@ -353,7 +357,7 @@ export function extractFrontendInvokeCalls(desktopSource, symbolMap) {
   return calls
 }
 
-async function resolveRustCommandFile(commandsDir, modPath) {
+function resolveRustCommandFile(commandsDir, modPath) {
   const segments = modPath.split('::')
   const direct = join(commandsDir, ...segments.slice(0, -1), `${segments[segments.length - 1]}.rs`)
   if (existsSync(direct)) return direct
@@ -436,7 +440,7 @@ export async function validateCommandContracts(repoRoot, options = {}) {
     const payloadErrors = []
 
     for (const { modPath, name } of registeredEntries) {
-      const filePath = await resolveRustCommandFile(commandsDir, modPath)
+      const filePath = resolveRustCommandFile(commandsDir, modPath)
       if (!filePath) {
         payloadErrors.push(`Could not find Rust module file for commands::${modPath}::${name}`)
         continue
