@@ -619,23 +619,60 @@ function compareValuesWithOperator(operator: string, lhs: number | string, rhs: 
   }
 }
 
-function matchesExcelWildcard(text: string, pattern: string): boolean {
-  let regexSource = '^'
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i]
-    if (ch === '~' && i + 1 < pattern.length) {
+const WILDCARD_STAR = -1
+const WILDCARD_QUESTION = -2
+
+export function matchesExcelWildcard(text: string, pattern: string): boolean {
+  const lowerText = text.toLowerCase()
+  const lowerPattern = pattern.toLowerCase()
+  const tokens: number[] = []
+
+  for (let i = 0; i < lowerPattern.length; i += 1) {
+    const ch = lowerPattern[i]
+    if (ch === '~' && i + 1 < lowerPattern.length) {
       i += 1
-      regexSource += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      tokens.push(lowerPattern.charCodeAt(i))
     } else if (ch === '*') {
-      regexSource += '.*'
+      if (tokens.length === 0 || tokens[tokens.length - 1] !== WILDCARD_STAR) {
+        tokens.push(WILDCARD_STAR)
+      }
     } else if (ch === '?') {
-      regexSource += '.'
+      tokens.push(WILDCARD_QUESTION)
     } else {
-      regexSource += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      tokens.push(lowerPattern.charCodeAt(i))
     }
   }
-  regexSource += '$'
-  return new RegExp(regexSource, 'i').test(text)
+
+  let ti = 0
+  let pi = 0
+  let starIdx = -1
+  let matchIdx = 0
+
+  while (ti < lowerText.length) {
+    if (
+      pi < tokens.length
+      && (tokens[pi] === WILDCARD_QUESTION || tokens[pi] === lowerText.charCodeAt(ti))
+    ) {
+      ti += 1
+      pi += 1
+    } else if (pi < tokens.length && tokens[pi] === WILDCARD_STAR) {
+      starIdx = pi
+      matchIdx = ti
+      pi += 1
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1
+      matchIdx += 1
+      ti = matchIdx
+    } else {
+      return false
+    }
+  }
+
+  while (pi < tokens.length && tokens[pi] === WILDCARD_STAR) {
+    pi += 1
+  }
+
+  return pi === tokens.length
 }
 
 function evaluateCustomFilterRule(
