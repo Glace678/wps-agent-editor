@@ -564,7 +564,7 @@ fn resolve_current_file_grant(
     path: &str,
     grant_id: String,
 ) -> AppResult<crate::files::models::GrantedPath> {
-    let resolved = access.resolve(owner, path, &grant_id, false, Some(false))?;
+    let resolved = access.resolve_allow_missing(owner, path, &grant_id, false, Some(false))?;
     ensure_file_can_be_opened(&resolved)?;
     Ok(crate::files::models::GrantedPath {
         path: crate::files::path_string(&resolved)?,
@@ -687,8 +687,13 @@ fn resolve_open_files_grants(
 ) -> AppResult<Vec<crate::files::models::GrantedPath>> {
     let mut resolved_files = Vec::with_capacity(files.len());
     for request in files {
-        let resolved =
-            access.resolve(owner, &request.path, &request.grant_id, false, Some(false))?;
+        let resolved = access.resolve_allow_missing(
+            owner,
+            &request.path,
+            &request.grant_id,
+            false,
+            Some(false),
+        )?;
         ensure_file_can_be_opened(&resolved)?;
         resolved_files.push(crate::files::models::GrantedPath {
             path: crate::files::path_string(&resolved)?,
@@ -1999,6 +2004,188 @@ mod tests {
         // Passing an empty list clears the window's open set.
         set_open_files_for_owner("win-b", Vec::new(), &state).unwrap();
         assert!(!state.is_file_open_in_other_window("win-a", &file_a));
+    }
+
+    #[test]
+    fn set_open_files_and_current_file_allow_externally_deleted_granted_files_while_keeping_strict_checks(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let file_a = temp.path().join("deleted-a.txt");
+        let file_b = temp.path().join("closed-b.txt");
+        let file_c = temp.path().join("opened-c.txt");
+        let subdir = temp.path().join("folder");
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"beta").unwrap();
+        std::fs::write(&file_c, b"gamma").unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let canonical_a = std::fs::canonicalize(&file_a).unwrap();
+        let canonical_b = std::fs::canonicalize(&file_b).unwrap();
+        let canonical_c = std::fs::canonicalize(&file_c).unwrap();
+        let canonical_dir = std::fs::canonicalize(&subdir).unwrap();
+
+        let grant_a = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &canonical_a,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_b = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &canonical_b,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_c = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &canonical_c,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_dir = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &canonical_dir,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+
+        // Initially win-1 has A and B open.
+        set_open_files_for_owner(
+            "win-1",
+            vec![
+                crate::files::models::PathAccessRequest {
+                    path: grant_a.path.clone(),
+                    grant_id: grant_a.grant_id.clone(),
+                },
+                crate::files::models::PathAccessRequest {
+                    path: grant_b.path.clone(),
+                    grant_id: grant_b.grant_id.clone(),
+                },
+            ],
+            &state,
+        )
+        .unwrap();
+        assert!(state.is_file_open_in_other_window("win-2", &canonical_a));
+        assert!(state.is_file_open_in_other_window("win-2", &canonical_b));
+
+        // Externally delete A while its tab is still open, then close B and open C.
+        std::fs::remove_file(&canonical_a).unwrap();
+
+        set_open_files_for_owner(
+            "win-1",
+            vec![
+                crate::files::models::PathAccessRequest {
+                    path: grant_a.path.clone(),
+                    grant_id: grant_a.grant_id.clone(),
+                },
+                crate::files::models::PathAccessRequest {
+                    path: grant_c.path.clone(),
+                    grant_id: grant_c.grant_id.clone(),
+                },
+            ],
+            &state,
+        )
+        .unwrap();
+
+        // B must no longer have a ghost lock or peer-notification entry; C must be tracked.
+        assert!(!state.is_file_open_in_other_window("win-2", &canonical_b));
+        assert!(state
+            .peer_windows_with_path("win-2", &canonical_b)
+            .1
+            .is_empty());
+        assert!(state.is_file_open_in_other_window("win-2", &canonical_c));
+        assert_eq!(
+            state.peer_windows_with_path("win-2", &canonical_c).1,
+            vec!["win-1".to_owned()]
+        );
+        assert!(state.is_file_open_in_other_window("win-2", &canonical_a));
+
+        // Focusing the externally deleted tab A must also succeed via resolve_current_file_grant.
+        let resolved_current = resolve_current_file_grant(
+            &state.files.access,
+            "win-1",
+            &grant_a.path,
+            grant_a.grant_id.clone(),
+        )
+        .unwrap();
+        assert_eq!(resolved_current.path, grant_a.path);
+        assert_eq!(resolved_current.grant_id, grant_a.grant_id);
+
+        // Unauthorized missing paths must still be rejected with ACCESS_DENIED.
+        let forged_missing = temp.path().join("never-authorized.txt");
+        let forged_missing_str = forged_missing.to_string_lossy().into_owned();
+        let err = set_open_files_for_owner(
+            "win-1",
+            vec![crate::files::models::PathAccessRequest {
+                path: forged_missing_str.clone(),
+                grant_id: "forged-grant-id".to_owned(),
+            }],
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::ACCESS_DENIED);
+
+        let err = resolve_current_file_grant(
+            &state.files.access,
+            "win-1",
+            &forged_missing_str,
+            "forged-grant-id".to_owned(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::ACCESS_DENIED);
+
+        // Directory paths must still be rejected with INVALID_PATH.
+        let err = set_open_files_for_owner(
+            "win-1",
+            vec![crate::files::models::PathAccessRequest {
+                path: grant_dir.path.clone(),
+                grant_id: grant_dir.grant_id.clone(),
+            }],
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::INVALID_PATH);
+
+        let err = resolve_current_file_grant(
+            &state.files.access,
+            "win-1",
+            &grant_dir.path,
+            grant_dir.grant_id.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::INVALID_PATH);
+
+        // Closing the deleted tab A removes it cleanly from AppState::current_files.
+        set_open_files_for_owner(
+            "win-1",
+            vec![crate::files::models::PathAccessRequest {
+                path: grant_c.path.clone(),
+                grant_id: grant_c.grant_id.clone(),
+            }],
+            &state,
+        )
+        .unwrap();
+        assert!(!state.is_file_open_in_other_window("win-2", &canonical_a));
+        assert!(state.is_file_open_in_other_window("win-2", &canonical_c));
     }
 
     #[tokio::test]
