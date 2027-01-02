@@ -233,6 +233,7 @@ async function main() {
   verifySharedExportStyleIdentity()
   await verifyNumFmtDisplayAndEmptyCells()
   await verifyExtendedStyleBorderTextAndFormulaRoundtrip()
+  await verifyOoxmlZeroAlphaColorsRoundtrip()
 
   console.log('Excel style round-trip passed')
 }
@@ -288,9 +289,7 @@ function verifyIndexedColorsAndTint(): void {
 }
 
 function verifyAlphaNormalizeAndFillFallback(): void {
-  // Fully transparent OOXML ARGB and CSS colors return undefined.
-  assert.equal(normalizeRgb('00000000'), undefined)
-  assert.equal(normalizeRgb('00FF0000'), undefined)
+  // Fully transparent CSS colors return undefined.
   assert.equal(normalizeRgb('#FF000000'), undefined)
   assert.equal(normalizeRgb('#F000'), undefined)
   assert.equal(normalizeRgb('rgba(0,0,0,0)'), undefined)
@@ -298,6 +297,13 @@ function verifyAlphaNormalizeAndFillFallback(): void {
   assert.equal(normalizeRgb('rgba(255, 0, 0, .0)'), undefined)
   assert.equal(fortuneColorToArgb('rgba(0,0,0,0)'), undefined)
   assert.equal(fortuneColorToArgb('#FF000000'), undefined)
+
+  // OOXML 8-digit ARGB ignores the leading alpha byte per ECMA-376 (00RRGGBB is common).
+  assert.equal(normalizeRgb('00000000'), '000000')
+  assert.equal(normalizeRgb('00FF0000'), 'FF0000')
+  assert.equal(normalizeRgb('00FFFF00'), 'FFFF00')
+  assert.equal(normalizeRgb('000000FF'), '0000FF')
+  assert.equal(normalizeRgb('0000FF00'), '00FF00')
 
   // Distinguish CSS #RRGGBBAA from OOXML AARRGGBB.
   assert.equal(normalizeRgb('#FF000080'), 'FF0000')
@@ -314,7 +320,7 @@ function verifyAlphaNormalizeAndFillFallback(): void {
   assert.equal(normalizeRgb('rgba(255, 0, 0, 0.5)'), 'FF0000')
   assert.equal(normalizeRgb('rgba(16, 32, 48, .25)'), '102030')
 
-  // Fill fallback to bgColor when fgColor is auto or transparent.
+  // Fill fallback to bgColor when fgColor is auto or transparent CSS color.
   assert.equal(
     toFortuneStyle({
       fill: {
@@ -331,12 +337,36 @@ function verifyAlphaNormalizeAndFillFallback(): void {
       fill: {
         type: 'pattern',
         pattern: 'solid',
-        fgColor: { argb: '00000000' },
+        fgColor: { argb: '#00000000' },
         bgColor: { argb: 'FF3366FF' },
       },
     } as unknown as ExcelJS.Cell, []).bg,
     '#3366FF',
   )
+  // Blank pattern:'none' fill or auto:true color must not turn 00000000 into solid black.
+  assert.equal(
+    toFortuneStyle({
+      fill: {
+        type: 'pattern',
+        pattern: 'none',
+        fgColor: { argb: '00000000' },
+        bgColor: { argb: '00000000' },
+      },
+    } as unknown as ExcelJS.Cell, []).bg,
+    undefined,
+  )
+  assert.equal(
+    toFortuneStyle({
+      fill: {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { auto: true, argb: '00000000' },
+        bgColor: { indexed: 65 },
+      },
+    } as unknown as ExcelJS.Cell, []).bg,
+    undefined,
+  )
+  // Explicit solid fill with 00000000 represents black (#000000).
   assert.equal(
     toFortuneStyle({
       fill: {
@@ -346,7 +376,7 @@ function verifyAlphaNormalizeAndFillFallback(): void {
         bgColor: { indexed: 65 },
       },
     } as unknown as ExcelJS.Cell, []).bg,
-    undefined,
+    '#000000',
   )
 }
 
@@ -799,6 +829,82 @@ async function verifyExtendedStyleBorderTextAndFormulaRoundtrip(): Promise<void>
   assert.equal(editedWs.getCell('A1').alignment?.horizontal, 'right')
   assert.equal(editedWs.getCell('A1').alignment?.vertical, 'top')
   assert.equal(editedWs.getCell('B1').font?.underline, undefined)
+}
+
+async function verifyOoxmlZeroAlphaColorsRoundtrip(): Promise<void> {
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('ZeroAlpha', {
+    properties: {
+      tabColor: { argb: '0000FF00' },
+    },
+  })
+
+  // Font color with 00 leading alpha (openpyxl / Apache POI / SheetJS default format).
+  ws.getCell('A1').value = 'RedFont'
+  ws.getCell('A1').font = { name: 'Segoe UI', size: 11, color: { argb: '00FF0000' } }
+
+  // Solid fill color with 00 leading alpha.
+  ws.getCell('A2').value = 'YellowFill'
+  ws.getCell('A2').fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { argb: '00FFFF00' },
+  }
+
+  // Border color with 00 leading alpha.
+  ws.getCell('A3').value = 'BlueBorder'
+  ws.getCell('A3').border = {
+    top: { style: 'thin', color: { argb: '000000FF' } },
+    left: { style: 'thin', color: { argb: '000000FF' } },
+    bottom: { style: 'thin', color: { argb: '000000FF' } },
+    right: { style: 'thin', color: { argb: '000000FF' } },
+  }
+
+  // Blank fill (pattern: 'none') with 00000000 must stay uncolored.
+  ws.getCell('A4').value = 'NoFill'
+  ws.getCell('A4').fill = {
+    type: 'pattern',
+    pattern: 'none',
+    fgColor: { argb: '00000000' },
+  }
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const imported = await xlsxBufferToSheets(
+    Uint8Array.from(new Uint8Array(rawBuf as ArrayBuffer)).buffer,
+  )
+  assert.equal(imported.length, 1)
+  const sheet = imported[0]
+
+  // Verify imported colors preserve RGB from 00RRGGBB.
+  assert.equal(sheet.color, '#00FF00')
+  assert.equal(findCell(sheet, 0, 0)?.fc, '#FF0000')
+  assert.equal(findCell(sheet, 1, 0)?.bg, '#FFFF00')
+  assert.equal(findCell(sheet, 3, 0)?.bg, undefined)
+
+  const a3Border = (sheet.config?.borderInfo ?? []).find(
+    (entry: { rangeType?: string; value?: { row_index?: number; col_index?: number } }) =>
+      entry.rangeType === 'cell' && entry.value?.row_index === 2 && entry.value?.col_index === 0,
+  )
+  assert.equal(a3Border?.value?.t?.color, '#0000FF')
+  assert.equal(a3Border?.value?.l?.color, '#0000FF')
+  assert.equal(a3Border?.value?.b?.color, '#0000FF')
+  assert.equal(a3Border?.value?.r?.color, '#0000FF')
+
+  // Verify re-export preserves all RGB colors (normalized with FF alpha) and keeps A4 uncolored.
+  const exportedBuf = await sheetsToXlsxBuffer(imported)
+  const reloadedWb = new ExcelJS.Workbook()
+  await reloadedWb.xlsx.load(exportedBuf as never)
+  const reloadedWs = reloadedWb.getWorksheet('ZeroAlpha')
+  assert.ok(reloadedWs)
+  assert.equal(reloadedWs.properties.tabColor?.argb, 'FF00FF00')
+  assert.equal(reloadedWs.getCell('A1').font?.color?.argb, 'FFFF0000')
+  assert.equal((reloadedWs.getCell('A2').fill as ExcelJS.FillPattern | undefined)?.fgColor?.argb, 'FFFFFF00')
+  assert.equal(reloadedWs.getCell('A3').border?.top?.color?.argb, 'FF0000FF')
+  assert.equal(reloadedWs.getCell('A3').border?.left?.color?.argb, 'FF0000FF')
+  assert.equal(reloadedWs.getCell('A3').border?.bottom?.color?.argb, 'FF0000FF')
+  assert.equal(reloadedWs.getCell('A3').border?.right?.color?.argb, 'FF0000FF')
+  const reloadedA4Fill = reloadedWs.getCell('A4').fill as ExcelJS.FillPattern | undefined
+  assert.notEqual(reloadedA4Fill?.pattern, 'solid')
 }
 
 main().catch((error) => {
