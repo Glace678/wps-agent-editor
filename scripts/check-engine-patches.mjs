@@ -563,6 +563,8 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('function renameSheetReferences(ctx, oldName, newName)')
       && content.includes('function syncCseArrayFormula(cell, rewriteFn)')
       && content.includes('function rewriteSheetConditionalFormatReferences(ctx, rewriteFn)')
+      && content.includes('function rewriteSheetDataVerificationReferences(ctx, rewriteFn)')
+      && content.includes('function rewriteSheetHyperlinkReferences(ctx, oldName, newName, isDelete)')
       && content.includes('skipRecalcForCseArray: true')
       && content.includes('var ARRAY_MATCH_EMPTY = [];')
       && content.includes('bySheet.forEach(function (list)')
