@@ -204,6 +204,33 @@ export function parseA1Range(raw: string): ParsedA1Range | null {
   }
 }
 
+export type ExcelSheetReferenceResolution =
+  | { ok: true; sheet?: string }
+  | { ok: false; explicitSheet: string; refSheet: string }
+
+export function resolveExcelSheetReference(
+  explicitSheet?: string,
+  refSheet?: string,
+): ExcelSheetReferenceResolution {
+  const normalizedExplicit = explicitSheet?.trim() || undefined
+  const normalizedRef = refSheet?.trim() || undefined
+  if (
+    normalizedExplicit
+    && normalizedRef
+    && normalizedExplicit.toLowerCase() !== normalizedRef.toLowerCase()
+  ) {
+    return {
+      ok: false,
+      explicitSheet: normalizedExplicit,
+      refSheet: normalizedRef,
+    }
+  }
+  return {
+    ok: true,
+    sheet: normalizedExplicit ?? normalizedRef,
+  }
+}
+
 interface SheetCellRunLike {
   v?: unknown
 }
@@ -769,22 +796,18 @@ export function readExcelDocument(
     }
   }
 
-  const explicitSheetOption = options?.sheet?.trim()
-  if (
-    explicitSheetOption
-    && parsedRange?.sheet
-    && explicitSheetOption.toLowerCase() !== parsedRange.sheet.toLowerCase()
-  ) {
+  const sheetResolution = resolveExcelSheetReference(options?.sheet, parsedRange?.sheet)
+  if (!sheetResolution.ok) {
     return {
       success: false,
       code: 'NOT_FOUND',
-      error: `NOT_FOUND: conflicting sheet "${explicitSheetOption}" and range sheet "${parsedRange.sheet}".`,
+      error: `NOT_FOUND: conflicting sheet "${sheetResolution.explicitSheet}" and range sheet "${sheetResolution.refSheet}".`,
       docVersion,
       availableSheets: summaries.map((s) => s.name),
     }
   }
 
-  const requestedSheet = explicitSheetOption || parsedRange?.sheet || stableObj?.sheet?.trim()
+  const requestedSheet = sheetResolution.sheet || stableObj?.sheet?.trim()
   let targetSummary: CachedExcelSheetSummary | undefined
   if (requestedSheet) {
     const needle = requestedSheet.toLowerCase()
@@ -1475,16 +1498,23 @@ function resolveSingleWrite(
 ): ResolvedCellWrite | { error: string; existingFormula?: string; ref?: string; anchorRef?: string } {
   let row: number
   let col: number
-  let sheetNameArg = item.sheet ?? defaultSheet
+  const explicitSheet = item.sheet?.trim() || defaultSheet?.trim() || undefined
+  let sheetNameArg = explicitSheet
 
   if (typeof item.ref === 'string' && item.ref.trim()) {
     const parsed = parseA1Ref(item.ref)
     if (!parsed) {
       return { error: `INVALID_CELL_REF: "${item.ref}" is not a valid A1 cell reference` }
     }
+    const sheetResolution = resolveExcelSheetReference(explicitSheet, parsed.sheet)
+    if (!sheetResolution.ok) {
+      return {
+        error: `SHEET_REF_CONFLICT: explicit sheet "${sheetResolution.explicitSheet}" conflicts with reference sheet "${sheetResolution.refSheet}" in "${item.ref}".`,
+      }
+    }
     row = parsed.row
     col = parsed.col
-    if (parsed.sheet) sheetNameArg = parsed.sheet
+    sheetNameArg = sheetResolution.sheet
   } else if (
     typeof item.row === 'number'
     && Number.isFinite(item.row)

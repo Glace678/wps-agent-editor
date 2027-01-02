@@ -15,9 +15,12 @@ import {
   excelWorkbookIndexCache,
   isExcelWorkbookEditingCell,
   parseRangeRef,
+  readExcelDocument,
+  resolveExcelSheetReference,
   setExcelCellsBatch,
   setExcelCellValue,
 } from '../src/lightweight-office/agent/excel-document-ops'
+import { generateDocumentPreview } from '../src/lightweight-office/agent/document-preview'
 import {
   AGENT_EDIT_META_KEY,
   buildWordStructureIndex,
@@ -9490,6 +9493,273 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyExcelSheetRefConflictValidation(): Promise<void> {
+  // Unit checks for the shared sheet reference conflict validator
+  assert.deepEqual(resolveExcelSheetReference(undefined, undefined), { ok: true, sheet: undefined })
+  assert.deepEqual(resolveExcelSheetReference('  Revenue  ', undefined), { ok: true, sheet: 'Revenue' })
+  assert.deepEqual(resolveExcelSheetReference(undefined, ' Summary '), { ok: true, sheet: 'Summary' })
+  assert.deepEqual(resolveExcelSheetReference('revenue', 'Revenue'), { ok: true, sheet: 'revenue' })
+  assert.deepEqual(resolveExcelSheetReference('Revenue', 'Summary'), {
+    ok: false,
+    explicitSheet: 'Revenue',
+    refSheet: 'Summary',
+  })
+
+  const revenueData: any[][] = [
+    [{ v: 'Metric', m: 'Metric' }, { v: 'Value', m: 'Value' }],
+    [{ v: 'MRR', m: 'MRR' }, { v: 100, m: '100' }],
+  ]
+  const summaryData: any[][] = [
+    [{ v: 'Metric', m: 'Metric' }, { v: 'Value', m: 'Value' }],
+    [{ v: 'Total', m: 'Total' }, { v: 200, m: '200' }],
+  ]
+  const q1Data: any[][] = [
+    [{ v: 'Metric', m: 'Metric' }, { v: 'Value', m: 'Value' }],
+    [{ v: 'Q1', m: 'Q1' }, { v: 300, m: '300' }],
+  ]
+  const sheets = [
+    { id: 'rev', name: 'Revenue', status: 1, data: revenueData },
+    { id: 'sum', name: 'Summary', status: 0, data: summaryData },
+    { id: 'q1', name: 'Q1 Revenue', status: 0, data: q1Data },
+  ]
+  const dataById: Record<string, any[][]> = {
+    rev: revenueData,
+    sum: summaryData,
+    q1: q1Data,
+  }
+  const workbook = {
+    getAllSheets: () => sheets,
+    getSheet: () => sheets[0],
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+      const target = dataById[opts?.id ?? 'rev'] ?? revenueData
+      const cell = target[r]?.[c]
+      if (!cell) return null
+      if (opts?.type === 'f') return cell.f ?? null
+      if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+      return cell.v ?? null
+    },
+    setCellValue: (r: number, c: number, v: unknown, opts?: { id?: string }) => {
+      const target = dataById[opts?.id ?? 'rev'] ?? revenueData
+      while (target.length <= r) target.push([])
+      target[r][c] = { v, m: String(v) }
+    },
+  }
+
+  const filePath = '/virtual/sheet-ref-conflict.xlsx'
+  documentBridge.setExcel(workbook as never, filePath)
+  registerFileGrant({ path: filePath, grantId: 'grant-excel-conflict' }, 'document')
+  useFileSessionStore.getState().setDocuments([filePath], filePath)
+
+  try {
+    // 1. Conflicting sheet ('Revenue') vs ref prefix ('Summary!B2') must be blocked on all write paths
+    const singleConflict = setExcelCellValue(workbook as never, {
+      action: 'setCellValue',
+      sheet: 'Revenue',
+      ref: 'Summary!B2',
+      value: 999,
+    })
+    assert.equal(singleConflict.success, false)
+    assert.equal(singleConflict.changed, false)
+    assert.match(singleConflict.error ?? '', /SHEET_REF_CONFLICT/)
+    assert.equal(revenueData[1][1].v, 100)
+    assert.equal(summaryData[1][1].v, 200)
+
+    // Top-level command.sheet conflict in setCells fails atomically without mutating earlier valid cells
+    const batchTopConflict = setExcelCellsBatch(workbook as never, {
+      action: 'setCells',
+      sheet: 'Revenue',
+      cells: [
+        { ref: 'B2', value: 777 },
+        { ref: 'Summary!B2', value: 888 },
+      ],
+    })
+    assert.equal(batchTopConflict.success, false)
+    assert.equal(batchTopConflict.changed, false)
+    assert.equal(batchTopConflict.failedIndex, 1)
+    assert.match(batchTopConflict.error ?? '', /SHEET_REF_CONFLICT/)
+    assert.equal(revenueData[1][1].v, 100)
+    assert.equal(summaryData[1][1].v, 200)
+
+    // Per-item item.sheet conflict in setCells fails atomically
+    const batchItemConflict = setExcelCellsBatch(workbook as never, {
+      action: 'setCells',
+      cells: [
+        { sheet: 'Revenue', ref: 'Summary!B2', value: 888 },
+      ],
+    })
+    assert.equal(batchItemConflict.success, false)
+    assert.equal(batchItemConflict.changed, false)
+    assert.equal(batchItemConflict.failedIndex, 0)
+    assert.match(batchItemConflict.error ?? '', /SHEET_REF_CONFLICT/)
+    assert.equal(revenueData[1][1].v, 100)
+    assert.equal(summaryData[1][1].v, 200)
+
+    // 2. Preview path returns canApply: false on conflict
+    const previewConflictSingle = await generateDocumentPreview(
+      {
+        kind: 'excel',
+        filePath,
+        revision: 0,
+        plainText: '',
+        superdoc: null,
+        workbook: workbook as never,
+        pdfAdapter: null,
+        pdfText: '',
+        codeEditor: null,
+      },
+      { action: 'setCellValue', sheet: 'Revenue', ref: 'Summary!B2', value: 999 },
+      () => null,
+    )
+    assert.equal(previewConflictSingle.canApply, false)
+    assert.match(previewConflictSingle.error ?? '', /SHEET_REF_CONFLICT/)
+
+    const previewConflictBatch = await generateDocumentPreview(
+      {
+        kind: 'excel',
+        filePath,
+        revision: 0,
+        plainText: '',
+        superdoc: null,
+        workbook: workbook as never,
+        pdfAdapter: null,
+        pdfText: '',
+        codeEditor: null,
+      },
+      {
+        action: 'setCells',
+        sheet: 'Revenue',
+        cells: [{ ref: 'Summary!B2', value: 888 }],
+      },
+      () => null,
+    )
+    assert.equal(previewConflictBatch.canApply, false)
+    assert.match(previewConflictBatch.error ?? '', /SHEET_REF_CONFLICT/)
+
+    // 3. Read path returns NOT_FOUND on conflict
+    const readConflict = readExcelDocument(workbook as never, {
+      sheet: 'Revenue',
+      range: 'Summary!B2:B2',
+    })
+    assert.equal(readConflict.success, false)
+    assert.equal(readConflict.code, 'NOT_FOUND')
+    assert.deepEqual(readConflict.availableSheets, ['Revenue', 'Summary', 'Q1 Revenue'])
+
+    // 4. Readonly locate path returns NOT_FOUND on conflict (both stableRef and fallback)
+    const locateStableConflict = await readonlyDocumentLocator.locate({
+      filePath,
+      grantId: 'grant-excel-conflict',
+      stableRef: { kind: 'excel-range', sheet: 'Revenue', range: 'Summary!B2' },
+    })
+    assert.equal(locateStableConflict.ok, false)
+    assert.equal(locateStableConflict.errorCode, 'NOT_FOUND')
+
+    const locateFallbackConflict = await readonlyDocumentLocator.locate({
+      filePath,
+      grantId: 'grant-excel-conflict',
+      fallback: { sheet: 'Revenue', range: 'Summary!B2' },
+    })
+    assert.equal(locateFallbackConflict.ok, false)
+    assert.equal(locateFallbackConflict.errorCode, 'NOT_FOUND')
+
+    // 5. Negative controls: valid non-conflicting inputs must continue succeeding
+    // 5a. Case-insensitive same-sheet match
+    const readCaseMatch = readExcelDocument(workbook as never, {
+      sheet: 'revenue',
+      range: 'Revenue!B2:B2',
+    })
+    assert.equal(readCaseMatch.success, true)
+
+    const locateCaseMatch = await readonlyDocumentLocator.locate({
+      filePath,
+      grantId: 'grant-excel-conflict',
+      stableRef: { kind: 'excel-range', sheet: 'revenue', range: 'Revenue!B2' },
+    })
+    assert.equal(locateCaseMatch.ok, true)
+    assert.equal(locateCaseMatch.resolvedAnchor?.sheet, 'Revenue')
+
+    const writeCaseMatch = setExcelCellValue(workbook as never, {
+      action: 'setCellValue',
+      sheet: 'revenue',
+      ref: 'Revenue!B2',
+      value: 111,
+    })
+    assert.equal(writeCaseMatch.success, true)
+    assert.equal(revenueData[1][1].v, 111)
+    assert.equal(summaryData[1][1].v, 200)
+
+    // 5b. Quoted sheet name with spaces
+    const readQuotedMatch = readExcelDocument(workbook as never, {
+      sheet: 'Q1 Revenue',
+      range: "'Q1 Revenue'!B2:B2",
+    })
+    assert.equal(readQuotedMatch.success, true)
+
+    const locateQuotedMatch = await readonlyDocumentLocator.locate({
+      filePath,
+      grantId: 'grant-excel-conflict',
+      fallback: { sheet: 'Q1 Revenue', range: "'Q1 Revenue'!B2" },
+    })
+    assert.equal(locateQuotedMatch.ok, true)
+    assert.equal(locateQuotedMatch.resolvedAnchor?.sheet, 'Q1 Revenue')
+
+    const writeQuotedMatch = setExcelCellValue(workbook as never, {
+      action: 'setCellValue',
+      sheet: 'Q1 Revenue',
+      ref: "'Q1 Revenue'!B2",
+      value: 333,
+    })
+    assert.equal(writeQuotedMatch.success, true)
+    assert.equal(q1Data[1][1].v, 333)
+
+    // 5c. Only one side specifies sheet
+    const writeExplicitOnly = setExcelCellValue(workbook as never, {
+      action: 'setCellValue',
+      sheet: 'Revenue',
+      ref: 'B2',
+      value: 125,
+    })
+    assert.equal(writeExplicitOnly.success, true)
+    assert.equal(revenueData[1][1].v, 125)
+
+    const writePrefixedOnly = setExcelCellValue(workbook as never, {
+      action: 'setCellValue',
+      ref: 'Summary!B2',
+      value: 225,
+    })
+    assert.equal(writePrefixedOnly.success, true)
+    assert.equal(summaryData[1][1].v, 225)
+
+    // 5d. Legitimate cross-sheet setCells omitting top-level command.sheet
+    const crossSheetBatch = setExcelCellsBatch(workbook as never, {
+      action: 'setCells',
+      cells: [
+        { ref: 'Revenue!B2', value: 150 },
+        { ref: 'Summary!B2', value: 250 },
+      ],
+    })
+    assert.equal(crossSheetBatch.success, true)
+    assert.equal(crossSheetBatch.changed, true)
+    assert.equal(revenueData[1][1].v, 150)
+    assert.equal(summaryData[1][1].v, 250)
+
+    // 5e. Per-item sheet override with unprefixed ref overrides defaultSheet without conflict
+    const itemOverrideBatch = setExcelCellsBatch(workbook as never, {
+      action: 'setCells',
+      sheet: 'Revenue',
+      cells: [
+        { ref: 'B2', value: 160 },
+        { sheet: 'Summary', ref: 'B2', value: 260 },
+      ],
+    })
+    assert.equal(itemOverrideBatch.success, true)
+    assert.equal(revenueData[1][1].v, 160)
+    assert.equal(summaryData[1][1].v, 260)
+  } finally {
+    forgetFileGrant(filePath)
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9796,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyExcelSheetRefConflictValidation()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
