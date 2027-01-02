@@ -23,7 +23,7 @@ use self::{
         lock_and_verify_disk, read_disk_fingerprint, resolve_authorized_path, verify_version_fresh,
     },
     store::{
-        DocumentIndexStore, EditorVersionState, IndexStoreStats, MAX_DISK_ENTRY_BYTES,
+        DocumentIndexStore, EditorVersionState, IndexStoreStats, SlotKey, MAX_DISK_ENTRY_BYTES,
         MAX_DISK_TOTAL_BYTES,
     },
 };
@@ -68,14 +68,18 @@ impl DocVersionKey {
         self
     }
 
+    /// Checks whether the underlying disk file identity and metadata match.
+    pub fn matches_disk_metadata(&self, other: &Self) -> bool {
+        self.path_key == other.path_key
+            && self.file_len == other.file_len
+            && self.modified_nanos == other.modified_nanos
+    }
+
     /// Disk-state documents (`dirty == false` on both sides) validate against
     /// `(path_key, file_len, modified_nanos)`. Dirty/in-editor buffers also
     /// require matching `(editor_generation, editor_revision, dirty)`.
     pub fn matches_version(&self, other: &Self) -> bool {
-        if self.path_key != other.path_key
-            || self.file_len != other.file_len
-            || self.modified_nanos != other.modified_nanos
-        {
+        if !self.matches_disk_metadata(other) {
             return false;
         }
         if self.dirty || other.dirty {
@@ -520,7 +524,7 @@ impl DocumentIndexService {
             let mut store = self.store.lock();
             let current_version =
                 compose_version_key(&store, owner, &canonical_key, file_len, modified_nanos);
-            if let Some(hit) = store.load_or_promote(&canonical_key, &current_version) {
+            if let Some(hit) = store.load_or_promote(owner, &canonical_key, &current_version) {
                 store.record_window_ref(owner, &canonical_key);
                 return Ok(hit);
             }
@@ -551,7 +555,8 @@ impl DocumentIndexService {
         }
 
         let shared = Arc::new(built);
-        store.insert_with_disk(&canonical_key, Arc::clone(&shared), !initial_version.dirty);
+        let slot = SlotKey::for_version(owner, &canonical_key, initial_version.dirty);
+        store.insert_with_disk(slot, Arc::clone(&shared), !initial_version.dirty);
         store.record_window_ref(owner, &canonical_key);
         Ok(shared)
     }
@@ -590,7 +595,11 @@ impl DocumentIndexService {
             },
         );
         store.bump_path_epoch(&canonical_key);
-        store.insert_with_disk(&canonical_key, Arc::clone(&index), false);
+        let dirty_slot = SlotKey::Dirty {
+            owner: ctx.owner.to_owned(),
+            path_key: canonical_key,
+        };
+        store.insert_with_disk(dirty_slot, Arc::clone(&index), false);
         Ok(index)
     }
 
@@ -621,7 +630,7 @@ impl DocumentIndexService {
 
         let mut store = self.store.lock();
         store.set_editor_state(ctx.owner, &canonical_key, editor_state);
-        store.evict_memory_only(&canonical_key);
+        store.evict_dirty_slot(ctx.owner, &canonical_key);
         store.bump_path_epoch(&canonical_key);
         Ok(updated_version)
     }
@@ -854,15 +863,35 @@ impl DocumentIndexService {
 
         if let Some(expected) = ctx.expected_version {
             if let Err(stale) = verify_version_fresh(expected, &current_version) {
-                store.evict_path_key(&canonical_key);
+                if !expected.matches_disk_metadata(&current_version) {
+                    store.evict_path_key(&canonical_key);
+                } else {
+                    let dirty_slot = SlotKey::Dirty {
+                        owner: ctx.owner.to_owned(),
+                        path_key: canonical_key.clone(),
+                    };
+                    if store
+                        .peek_memory_version(&dirty_slot)
+                        .is_some_and(|mem_ver| !mem_ver.matches_version(&current_version))
+                    {
+                        store.evict_dirty_slot(ctx.owner, &canonical_key);
+                    }
+                }
                 return Err(stale);
             }
         }
 
-        if let Some(mem) = store.get_memory(&canonical_key) {
+        let target_slot = SlotKey::for_version(ctx.owner, &canonical_key, current_version.dirty);
+        if let Some(mem) = store.get_memory(&target_slot) {
             if !mem.doc_version.matches_version(&current_version) {
                 let stale_expected = mem.doc_version.clone();
-                store.evict_path_key(&canonical_key);
+                if !mem.doc_version.matches_disk_metadata(&current_version) {
+                    store.evict_path_key(&canonical_key);
+                } else if current_version.dirty {
+                    store.evict_dirty_slot(ctx.owner, &canonical_key);
+                } else {
+                    store.evict_slot(&target_slot);
+                }
                 return Err(IndexError::stale_version(
                     "Cached document index does not match current file metadata or editor revision",
                     stale_expected,
@@ -873,7 +902,7 @@ impl DocumentIndexService {
             return Ok(mem);
         }
 
-        if let Some(disk_hit) = store.load_or_promote(&canonical_key, &current_version) {
+        if let Some(disk_hit) = store.load_or_promote(ctx.owner, &canonical_key, &current_version) {
             store.record_window_ref(ctx.owner, &canonical_key);
             return Ok(disk_hit);
         }

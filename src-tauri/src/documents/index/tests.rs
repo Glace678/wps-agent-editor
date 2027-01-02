@@ -459,7 +459,26 @@ async fn closing_tab_and_revoking_window_release_refs_and_unreferenced_dirty_ind
     state.set_window_open_files("win-1", vec![grant_a_w1.clone(), grant_b_w1.clone()]);
     state.set_window_open_files("win-2", vec![grant_b_w2.clone()]);
 
-    // Dirty index for doc_a (only in win-1) and doc_b (shared by win-1 & win-2).
+    // Build a shared clean index for doc_b (opened by win-1 & win-2), plus dirty
+    // indexes for doc_a (only in win-1) and doc_b (in win-1).
+    state
+        .document_index
+        .build_or_load(
+            &state.files.access,
+            "win-2",
+            &grant_b_w2.path,
+            &grant_b_w2.grant_id,
+            DocumentFormat::Word,
+            |_path, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("clean b"),
+                ))
+            },
+        )
+        .await
+        .unwrap();
     state
         .document_index
         .put_dirty_index(
@@ -500,14 +519,8 @@ async fn closing_tab_and_revoking_window_release_refs_and_unreferenced_dirty_ind
         )
         .await
         .unwrap();
-    // Record win-2 reference to doc_b as well.
     let key_a = path_key(dunce::simplified(&fs::canonicalize(&doc_a).unwrap()));
     let key_b = path_key(dunce::simplified(&fs::canonicalize(&doc_b).unwrap()));
-    state
-        .document_index
-        .store
-        .lock()
-        .record_window_ref("win-2", &key_b);
 
     // Closing doc_a in win-1 (via set_window_open_files) must immediately release doc_a dirty index.
     state.set_window_open_files("win-1", vec![grant_b_w1.clone()]);
@@ -519,17 +532,26 @@ async fn closing_tab_and_revoking_window_release_refs_and_unreferenced_dirty_ind
             "unreferenced dirty index for closed tab must be evicted"
         );
         assert!(
-            store.contains_memory_path(&key_b),
-            "still-open doc_b must remain in memory"
+            store.contains_dirty_slot("win-1", &key_b),
+            "still-open doc_b dirty slot for win-1 must remain in memory"
+        );
+        assert!(
+            store.contains_clean_slot(&key_b),
+            "shared clean slot for doc_b must remain in memory"
         );
     }
 
-    // Revoking win-1 keeps doc_b alive because win-2 still references it.
+    // Revoking win-1 immediately removes win-1's dirty slot (no orphan dirty residue)
+    // while keeping doc_b's shared clean slot alive because win-2 still references it.
     state.revoke_window("win-1");
     {
         let store = state.document_index.store.lock();
         assert!(!store.contains_window_ref("win-1", &key_b));
+        assert!(!store.contains_dirty_slot("win-1", &key_b));
+        assert!(!store.has_any_dirty_slot_for_owner("win-1"));
+        assert!(store.editor_state("win-1", &key_b).is_none());
         assert!(store.contains_window_ref("win-2", &key_b));
+        assert!(store.contains_clean_slot(&key_b));
         assert!(store.contains_memory_path(&key_b));
     }
 
@@ -1015,5 +1037,539 @@ async fn oversized_disk_entry_skips_disk_persistence_and_deleted_file_returns_st
             assert!(current_version.is_none());
         }
         other => panic!("expected StaleVersion, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn probe_c_path_a_multi_window_dirty_slots_prevent_cross_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = write_test_file(temp.path(), "contract.docx", b"shared-contract-base");
+    let access = AccessRegistry::default();
+    let grant_w1 = grant_read_write(&access, "win-1", &doc_path);
+    let grant_w2 = grant_read_write(&access, "win-2", &doc_path);
+    let service = DocumentIndexService::new(
+        temp.path().join(DISK_CACHE_SUBDIR),
+        IndexCacheBudget::for_tier(MemoryTier::Medium),
+    );
+    let canonical_key = path_key(dunce::simplified(&fs::canonicalize(&doc_path).unwrap()));
+
+    let mut cross_reads = 0usize;
+    for round in 0..10 {
+        let state = EditorVersionState {
+            editor_generation: 1,
+            editor_revision: (round + 1) as u64,
+            dirty: true,
+        };
+        let w1_text = format!("win-1 exclusive draft round-{round}");
+        let w2_text = format!("win-2 exclusive draft round-{round}");
+
+        let idx_w1 = service
+            .put_dirty_index(
+                &access,
+                &IndexAccessContext {
+                    owner: "win-1",
+                    path: &grant_w1.path,
+                    grant_id: &grant_w1.grant_id,
+                    expected_version: None,
+                },
+                state,
+                DocumentFormat::Word,
+                sample_word_nodes(&w1_text),
+            )
+            .await
+            .expect("put dirty index for win-1");
+
+        let idx_w2 = service
+            .put_dirty_index(
+                &access,
+                &IndexAccessContext {
+                    owner: "win-2",
+                    path: &grant_w2.path,
+                    grant_id: &grant_w2.grant_id,
+                    expected_version: None,
+                },
+                state,
+                DocumentFormat::Word,
+                sample_word_nodes(&w2_text),
+            )
+            .await
+            .expect("put dirty index for win-2");
+
+        let hits_w1 = service
+            .search(
+                &access,
+                &IndexAccessContext {
+                    owner: "win-1",
+                    path: &grant_w1.path,
+                    grant_id: &grant_w1.grant_id,
+                    expected_version: Some(&idx_w1.doc_version),
+                },
+                &IndexSearchQuery {
+                    query: "exclusive draft".to_owned(),
+                    limit: 5,
+                },
+            )
+            .expect("win-1 search should hit its own dirty slot");
+        assert_eq!(hits_w1.len(), 1);
+        if hits_w1[0].snippet != w1_text {
+            cross_reads += 1;
+        }
+
+        let hits_w2 = service
+            .search(
+                &access,
+                &IndexAccessContext {
+                    owner: "win-2",
+                    path: &grant_w2.path,
+                    grant_id: &grant_w2.grant_id,
+                    expected_version: Some(&idx_w2.doc_version),
+                },
+                &IndexSearchQuery {
+                    query: "exclusive draft".to_owned(),
+                    limit: 5,
+                },
+            )
+            .expect("win-2 search should hit its own dirty slot");
+        assert_eq!(hits_w2.len(), 1);
+        if hits_w2[0].snippet != w2_text {
+            cross_reads += 1;
+        }
+    }
+
+    assert_eq!(
+        cross_reads, 0,
+        "multi-window dirty cross-reads must be 0/10"
+    );
+    {
+        let store = service.store.lock();
+        assert!(store.contains_dirty_slot("win-1", &canonical_key));
+        assert!(store.contains_dirty_slot("win-2", &canonical_key));
+    }
+
+    // Revoking win-1 must remove win-1's dirty slot & editor_states without affecting win-2.
+    service.revoke_window("win-1");
+    {
+        let store = service.store.lock();
+        assert!(!store.has_any_dirty_slot_for_owner("win-1"));
+        assert!(store.editor_state("win-1", &canonical_key).is_none());
+        assert!(store.contains_dirty_slot("win-2", &canonical_key));
+        assert!(store.editor_state("win-2", &canonical_key).is_some());
+    }
+}
+
+#[tokio::test]
+async fn probe_c_path_b_clean_window_read_preserves_disk_snapshot_and_dirty_window_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = write_test_file(temp.path(), "agreement.docx", b"clean-disk-body");
+    let access = AccessRegistry::default();
+    let grant_w1 = grant_read_write(&access, "win-1", &doc_path);
+    let grant_w2 = grant_read_write(&access, "win-2", &doc_path);
+    let service = DocumentIndexService::new(
+        temp.path().join(DISK_CACHE_SUBDIR),
+        IndexCacheBudget::for_tier(MemoryTier::Medium),
+    );
+    let canonical_key = path_key(dunce::simplified(&fs::canonicalize(&doc_path).unwrap()));
+
+    let clean_idx = service
+        .build_or_load(
+            &access,
+            "win-2",
+            &grant_w2.path,
+            &grant_w2.grant_id,
+            DocumentFormat::Word,
+            |_path, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("clean disk paragraph"),
+                ))
+            },
+        )
+        .await
+        .expect("build clean index");
+    assert_eq!(service.stats().disk_entries, 1);
+
+    let snapshot_path = service.store.lock().disk_snapshot_path(&canonical_key);
+    assert!(snapshot_path.exists());
+
+    for round in 0..10 {
+        let dirty_state = EditorVersionState {
+            editor_generation: 1,
+            editor_revision: (round + 1) as u64,
+            dirty: true,
+        };
+        let dirty_text = format!("win-1 unsaved edit {round}");
+        let dirty_idx = service
+            .put_dirty_index(
+                &access,
+                &IndexAccessContext {
+                    owner: "win-1",
+                    path: &grant_w1.path,
+                    grant_id: &grant_w1.grant_id,
+                    expected_version: None,
+                },
+                dirty_state,
+                DocumentFormat::Word,
+                sample_word_nodes(&dirty_text),
+            )
+            .await
+            .expect("put dirty index for win-1");
+
+        // On odd rounds, evict ONLY the clean memory slot to verify disk-snapshot promotion too.
+        if round % 2 == 1 {
+            let mut store = service.store.lock();
+            store.evict_slot(&crate::documents::index::store::SlotKey::Clean(
+                canonical_key.clone(),
+            ));
+        }
+
+        // Clean window (win-2) reads the document: must hit clean memory/disk snapshot,
+        // never return STALE_VERSION, never delete disk snapshot, and never clear win-1 state.
+        let clean_hits = service
+            .search(
+                &access,
+                &IndexAccessContext {
+                    owner: "win-2",
+                    path: &grant_w2.path,
+                    grant_id: &grant_w2.grant_id,
+                    expected_version: Some(&clean_idx.doc_version),
+                },
+                &IndexSearchQuery {
+                    query: "clean disk".to_owned(),
+                    limit: 5,
+                },
+            )
+            .expect("clean window must hit valid clean snapshot");
+        assert_eq!(clean_hits.len(), 1);
+        assert_eq!(clean_hits[0].snippet, "clean disk paragraph");
+
+        // Disk snapshot and win-1 dirty slot + editor_states must remain intact.
+        assert!(snapshot_path.exists(), "disk snapshot must remain intact");
+        assert_eq!(service.stats().disk_entries, 1);
+        {
+            let store = service.store.lock();
+            assert!(store.contains_clean_slot(&canonical_key));
+            assert!(store.contains_dirty_slot("win-1", &canonical_key));
+            assert_eq!(
+                store.editor_state("win-1", &canonical_key),
+                Some(dirty_state)
+            );
+        }
+
+        // win-1 can still read its own dirty draft cleanly.
+        let dirty_hits = service
+            .search(
+                &access,
+                &IndexAccessContext {
+                    owner: "win-1",
+                    path: &grant_w1.path,
+                    grant_id: &grant_w1.grant_id,
+                    expected_version: Some(&dirty_idx.doc_version),
+                },
+                &IndexSearchQuery {
+                    query: "unsaved edit".to_owned(),
+                    limit: 5,
+                },
+            )
+            .expect("win-1 dirty draft must still be readable");
+        assert_eq!(dirty_hits.len(), 1);
+        assert_eq!(dirty_hits[0].snippet, dirty_text);
+    }
+}
+
+#[tokio::test]
+async fn dirty_slot_mismatch_and_revision_update_never_evict_clean_or_peer_dirty_slots() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = write_test_file(temp.path(), "proposal.docx", b"proposal-v1");
+    let access = AccessRegistry::default();
+    let grant_w1 = grant_read_write(&access, "win-1", &doc_path);
+    let grant_w2 = grant_read_write(&access, "win-2", &doc_path);
+    let grant_clean = grant_read_write(&access, "win-clean", &doc_path);
+    let service = DocumentIndexService::new(
+        temp.path().join(DISK_CACHE_SUBDIR),
+        IndexCacheBudget::for_tier(MemoryTier::Medium),
+    );
+    let canonical_key = path_key(dunce::simplified(&fs::canonicalize(&doc_path).unwrap()));
+
+    let clean_idx = service
+        .build_or_load(
+            &access,
+            "win-clean",
+            &grant_clean.path,
+            &grant_clean.grant_id,
+            DocumentFormat::Word,
+            |_path, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("clean proposal"),
+                ))
+            },
+        )
+        .await
+        .unwrap();
+
+    let w1_v1 = service
+        .put_dirty_index(
+            &access,
+            &IndexAccessContext {
+                owner: "win-1",
+                path: &grant_w1.path,
+                grant_id: &grant_w1.grant_id,
+                expected_version: None,
+            },
+            EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 1,
+                dirty: true,
+            },
+            DocumentFormat::Word,
+            sample_word_nodes("win-1 rev 1"),
+        )
+        .await
+        .unwrap();
+
+    let w2_v1 = service
+        .put_dirty_index(
+            &access,
+            &IndexAccessContext {
+                owner: "win-2",
+                path: &grant_w2.path,
+                grant_id: &grant_w2.grant_id,
+                expected_version: None,
+            },
+            EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 1,
+                dirty: true,
+            },
+            DocumentFormat::Word,
+            sample_word_nodes("win-2 rev 1"),
+        )
+        .await
+        .unwrap();
+
+    // Advance win-1 editor_state directly to rev 2 while its dirty slot still holds rev 1,
+    // triggering a dirty slot version mismatch inside load_fresh_index.
+    service.store.lock().set_editor_state(
+        "win-1",
+        &canonical_key,
+        EditorVersionState {
+            editor_generation: 1,
+            editor_revision: 2,
+            dirty: true,
+        },
+    );
+    let err = service
+        .search(
+            &access,
+            &IndexAccessContext {
+                owner: "win-1",
+                path: &grant_w1.path,
+                grant_id: &grant_w1.grant_id,
+                expected_version: None,
+            },
+            &IndexSearchQuery {
+                query: "win-1".to_owned(),
+                limit: 5,
+            },
+        )
+        .expect_err("win-1 mismatched dirty slot must return STALE_VERSION");
+    assert_eq!(err.code(), IndexErrorCode::StaleVersion);
+
+    // Only win-1's dirty slot is removed; disk snapshot, Clean slot, win-2 dirty slot,
+    // win-2 editor_states, and win-1 rev-2 editor_states all remain intact.
+    assert_eq!(service.stats().disk_entries, 1);
+    {
+        let store = service.store.lock();
+        assert!(!store.contains_dirty_slot("win-1", &canonical_key));
+        assert!(store.contains_clean_slot(&canonical_key));
+        assert!(store.contains_dirty_slot("win-2", &canonical_key));
+        assert_eq!(
+            store.editor_state("win-1", &canonical_key),
+            Some(EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 2,
+                dirty: true,
+            })
+        );
+        assert_eq!(
+            store.editor_state("win-2", &canonical_key),
+            Some(EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 1,
+                dirty: true,
+            })
+        );
+    }
+
+    // Stale expected_version from win-1 rev 1 also must not touch clean or win-2 slots.
+    let stale_expected_err = service
+        .search(
+            &access,
+            &IndexAccessContext {
+                owner: "win-1",
+                path: &grant_w1.path,
+                grant_id: &grant_w1.grant_id,
+                expected_version: Some(&w1_v1.doc_version),
+            },
+            &IndexSearchQuery {
+                query: "win-1".to_owned(),
+                limit: 5,
+            },
+        )
+        .expect_err("stale expected_version must return STALE_VERSION");
+    assert_eq!(stale_expected_err.code(), IndexErrorCode::StaleVersion);
+
+    // notify_editor_revision for win-1 also leaves Clean and win-2 Dirty slots intact.
+    service
+        .notify_editor_revision(
+            &access,
+            &IndexAccessContext {
+                owner: "win-1",
+                path: &grant_w1.path,
+                grant_id: &grant_w1.grant_id,
+                expected_version: None,
+            },
+            EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 3,
+                dirty: true,
+            },
+        )
+        .expect("notify editor revision for win-1");
+
+    // Both win-clean and win-2 continue reading their respective slots without error.
+    let clean_hits = service
+        .search(
+            &access,
+            &IndexAccessContext {
+                owner: "win-clean",
+                path: &grant_clean.path,
+                grant_id: &grant_clean.grant_id,
+                expected_version: Some(&clean_idx.doc_version),
+            },
+            &IndexSearchQuery {
+                query: "clean proposal".to_owned(),
+                limit: 5,
+            },
+        )
+        .expect("clean window search must succeed");
+    assert_eq!(clean_hits[0].snippet, "clean proposal");
+
+    let w2_hits = service
+        .search(
+            &access,
+            &IndexAccessContext {
+                owner: "win-2",
+                path: &grant_w2.path,
+                grant_id: &grant_w2.grant_id,
+                expected_version: Some(&w2_v1.doc_version),
+            },
+            &IndexSearchQuery {
+                query: "win-2 rev 1".to_owned(),
+                limit: 5,
+            },
+        )
+        .expect("win-2 dirty search must succeed");
+    assert_eq!(w2_hits[0].snippet, "win-2 rev 1");
+}
+
+#[tokio::test]
+async fn memory_budget_accounts_for_clean_and_dirty_slots_together_under_lru() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = write_test_file(temp.path(), "budget.docx", b"budget-doc");
+    let access = AccessRegistry::default();
+    let grant_clean = grant_read_write(&access, "win-clean", &doc_path);
+    let grant_w1 = grant_read_write(&access, "win-1", &doc_path);
+    let grant_w2 = grant_read_write(&access, "win-2", &doc_path);
+
+    let mem_budget = IndexCacheBudget {
+        max_entries: 2,
+        max_entry_bytes: 4096,
+        max_total_bytes: 8192,
+    };
+    let service = DocumentIndexService::new(temp.path().join(DISK_CACHE_SUBDIR), mem_budget);
+    let canonical_key = path_key(dunce::simplified(&fs::canonicalize(&doc_path).unwrap()));
+
+    let clean_idx = service
+        .build_or_load(
+            &access,
+            "win-clean",
+            &grant_clean.path,
+            &grant_clean.grant_id,
+            DocumentFormat::Word,
+            |_path, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes(&"c".repeat(400)),
+                ))
+            },
+        )
+        .await
+        .unwrap();
+
+    let w1_idx = service
+        .put_dirty_index(
+            &access,
+            &IndexAccessContext {
+                owner: "win-1",
+                path: &grant_w1.path,
+                grant_id: &grant_w1.grant_id,
+                expected_version: None,
+            },
+            EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 1,
+                dirty: true,
+            },
+            DocumentFormat::Word,
+            sample_word_nodes(&"a".repeat(400)),
+        )
+        .await
+        .unwrap();
+
+    let stats_two = service.stats();
+    assert_eq!(stats_two.memory_entries, 2);
+    assert_eq!(
+        stats_two.memory_bytes,
+        clean_idx.estimated_bytes() + w1_idx.estimated_bytes(),
+        "total_bytes must count both Clean and Dirty slots"
+    );
+
+    // Inserting a third slot (win-2 dirty) must evict the LRU slot (Clean) while keeping
+    // memory_entries <= max_entries and accounting for both remaining dirty slots.
+    let w2_idx = service
+        .put_dirty_index(
+            &access,
+            &IndexAccessContext {
+                owner: "win-2",
+                path: &grant_w2.path,
+                grant_id: &grant_w2.grant_id,
+                expected_version: None,
+            },
+            EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 1,
+                dirty: true,
+            },
+            DocumentFormat::Word,
+            sample_word_nodes(&"b".repeat(400)),
+        )
+        .await
+        .unwrap();
+
+    let stats_after_evict = service.stats();
+    assert_eq!(stats_after_evict.memory_entries, 2);
+    assert_eq!(
+        stats_after_evict.memory_bytes,
+        w1_idx.estimated_bytes() + w2_idx.estimated_bytes()
+    );
+    {
+        let store = service.store.lock();
+        assert!(!store.contains_clean_slot(&canonical_key));
+        assert!(store.contains_dirty_slot("win-1", &canonical_key));
+        assert!(store.contains_dirty_slot("win-2", &canonical_key));
     }
 }

@@ -42,8 +42,33 @@ pub struct IndexStoreStats {
     pub disk_bytes: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum SlotKey {
+    Clean(String),
+    Dirty { owner: String, path_key: String },
+}
+
+impl SlotKey {
+    pub(crate) fn for_version(owner: &str, path_key: &str, dirty: bool) -> Self {
+        if dirty {
+            Self::Dirty {
+                owner: owner.to_owned(),
+                path_key: path_key.to_owned(),
+            }
+        } else {
+            Self::Clean(path_key.to_owned())
+        }
+    }
+
+    pub(crate) fn path_key(&self) -> &str {
+        match self {
+            Self::Clean(path_key) | Self::Dirty { path_key, .. } => path_key,
+        }
+    }
+}
+
 struct MemoryIndexEntry {
-    path_key: String,
+    slot: SlotKey,
     index: Arc<DocumentIndex>,
     byte_len: usize,
 }
@@ -404,27 +429,33 @@ impl DocumentIndexStore {
             .insert(path_key.to_owned());
     }
 
-    pub(crate) fn get_memory(&mut self, path_key: &str) -> Option<Arc<DocumentIndex>> {
-        let position = self
-            .entries
-            .iter()
-            .position(|entry| entry.path_key == path_key)?;
+    pub(crate) fn get_memory(&mut self, slot: &SlotKey) -> Option<Arc<DocumentIndex>> {
+        let position = self.entries.iter().position(|entry| &entry.slot == slot)?;
         let entry = self.entries.remove(position)?;
         let index = Arc::clone(&entry.index);
         self.entries.push_back(entry);
         Some(index)
     }
 
+    pub(crate) fn peek_memory_version(&self, slot: &SlotKey) -> Option<&DocVersionKey> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.slot == slot)
+            .map(|entry| &entry.index.doc_version)
+    }
+
     pub(crate) fn load_or_promote(
         &mut self,
+        owner: &str,
         path_key: &str,
         current_version: &DocVersionKey,
     ) -> Option<Arc<DocumentIndex>> {
-        if let Some(mem) = self.get_memory(path_key) {
+        let slot = SlotKey::for_version(owner, path_key, current_version.dirty);
+        if let Some(mem) = self.get_memory(&slot) {
             if mem.doc_version.matches_version(current_version) {
                 return Some(mem);
             }
-            self.evict_memory_only(path_key);
+            self.evict_slot(&slot);
         }
         if current_version.dirty {
             return None;
@@ -435,12 +466,12 @@ impl DocumentIndexStore {
             return None;
         }
         let shared = Arc::new(disk_index);
-        self.insert_memory(path_key, Arc::clone(&shared));
+        self.insert_memory(SlotKey::Clean(path_key.to_owned()), Arc::clone(&shared));
         Some(shared)
     }
 
-    pub(crate) fn insert_memory(&mut self, path_key: &str, index: Arc<DocumentIndex>) {
-        self.evict_memory_only(path_key);
+    pub(crate) fn insert_memory(&mut self, slot: SlotKey, index: Arc<DocumentIndex>) {
+        self.evict_slot(&slot);
         let byte_len = index.estimated_bytes();
         if !self.budget.can_cache_entry(byte_len) {
             return;
@@ -455,7 +486,7 @@ impl DocumentIndexStore {
         }
         self.total_bytes = self.total_bytes.saturating_add(byte_len);
         self.entries.push_back(MemoryIndexEntry {
-            path_key: path_key.to_owned(),
+            slot,
             index,
             byte_len,
         });
@@ -463,20 +494,87 @@ impl DocumentIndexStore {
 
     pub(crate) fn insert_with_disk(
         &mut self,
-        path_key: &str,
+        slot: SlotKey,
         index: Arc<DocumentIndex>,
         persist_disk: bool,
     ) {
-        self.insert_memory(path_key, Arc::clone(&index));
-        if persist_disk && !index.doc_version.dirty {
-            let _ = self.disk.write(path_key, &index);
+        let clean_path_key = match &slot {
+            SlotKey::Clean(path_key) if persist_disk && !index.doc_version.dirty => {
+                Some(path_key.clone())
+            }
+            _ => None,
+        };
+        self.insert_memory(slot, Arc::clone(&index));
+        if let Some(path_key) = clean_path_key {
+            let _ = self.disk.write(&path_key, &index);
         }
+    }
+
+    pub(crate) fn evict_slot(&mut self, slot: &SlotKey) -> bool {
+        let mut removed = false;
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if &self.entries[idx].slot == slot {
+                if let Some(old) = self.entries.remove(idx) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
+                    removed = true;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
+
+    pub(crate) fn evict_dirty_slot(&mut self, owner: &str, path_key: &str) -> bool {
+        let mut removed = false;
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if matches!(
+                &self.entries[idx].slot,
+                SlotKey::Dirty {
+                    owner: entry_owner,
+                    path_key: entry_path_key,
+                } if entry_owner == owner && entry_path_key == path_key
+            ) {
+                if let Some(old) = self.entries.remove(idx) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
+                    removed = true;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
+
+    fn evict_owner_dirty_slots(&mut self, owner: &str) -> Vec<String> {
+        let mut evicted_paths = Vec::new();
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            let is_match = matches!(
+                &self.entries[idx].slot,
+                SlotKey::Dirty {
+                    owner: entry_owner,
+                    ..
+                } if entry_owner == owner
+            );
+            if is_match {
+                if let Some(old) = self.entries.remove(idx) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
+                    evicted_paths.push(old.slot.path_key().to_owned());
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        evicted_paths
     }
 
     pub(crate) fn evict_memory_only(&mut self, path_key: &str) {
         let mut idx = 0;
         while idx < self.entries.len() {
-            if self.entries[idx].path_key == path_key {
+            if self.entries[idx].slot.path_key() == path_key {
                 if let Some(old) = self.entries.remove(idx) {
                     self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
                 }
@@ -501,26 +599,6 @@ impl DocumentIndexStore {
         self.path_epochs.clear();
     }
 
-    fn is_referenced_by_any_window(&self, path_key: &str) -> bool {
-        self.window_refs
-            .values()
-            .any(|paths| paths.contains(path_key))
-    }
-
-    fn evict_if_unreferenced_dirty(&mut self, path_key: &str) {
-        if self.is_referenced_by_any_window(path_key) {
-            return;
-        }
-        let is_dirty = self
-            .entries
-            .iter()
-            .any(|entry| entry.path_key == path_key && entry.index.doc_version.dirty);
-        if is_dirty {
-            self.evict_memory_only(path_key);
-            self.bump_path_epoch(path_key);
-        }
-    }
-
     pub(crate) fn release_window_paths(&mut self, owner: &str, removed_path_keys: &[String]) {
         if let Some(paths) = self.window_refs.get_mut(owner) {
             for key in removed_path_keys {
@@ -532,7 +610,9 @@ impl DocumentIndexStore {
         }
         for key in removed_path_keys {
             self.editor_states.remove(&(owner.to_owned(), key.clone()));
-            self.evict_if_unreferenced_dirty(key);
+            if self.evict_dirty_slot(owner, key) {
+                self.bump_path_epoch(key);
+            }
         }
     }
 
@@ -544,8 +624,9 @@ impl DocumentIndexStore {
             .unwrap_or_default();
         self.editor_states
             .retain(|(entry_owner, _), _| entry_owner != owner);
-        for key in &removed_paths {
-            self.evict_if_unreferenced_dirty(key);
+        let evicted_dirty_paths = self.evict_owner_dirty_slots(owner);
+        for key in evicted_dirty_paths {
+            self.bump_path_epoch(&key);
         }
         removed_paths
     }
@@ -561,7 +642,42 @@ impl DocumentIndexStore {
 
     #[cfg(test)]
     pub(crate) fn contains_memory_path(&self, path_key: &str) -> bool {
-        self.entries.iter().any(|entry| entry.path_key == path_key)
+        self.entries
+            .iter()
+            .any(|entry| entry.slot.path_key() == path_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_clean_slot(&self, path_key: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(&entry.slot, SlotKey::Clean(key) if key == path_key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_dirty_slot(&self, owner: &str, path_key: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(
+                &entry.slot,
+                SlotKey::Dirty {
+                    owner: entry_owner,
+                    path_key: entry_path_key,
+                } if entry_owner == owner && entry_path_key == path_key
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_any_dirty_slot_for_owner(&self, owner: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(
+                &entry.slot,
+                SlotKey::Dirty {
+                    owner: entry_owner,
+                    ..
+                } if entry_owner == owner
+            )
+        })
     }
 
     #[cfg(test)]
