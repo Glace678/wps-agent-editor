@@ -1,4 +1,4 @@
-import type { PdfExtractTextOptions, PdfNormalizedRect, PdfOutlineItem, PdfPageImage, PdfPageLink, PdfRenderFormat, PdfRenderResult, PdfRotation, PdfSaveResult, PdfSearchMatch, PdfSearchTextOptions, PdfSearchTextResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import type { PdfAnnotationRecord, PdfExtractTextOptions, PdfNormalizedRect, PdfOutlineItem, PdfPageImage, PdfPageLink, PdfRenderFormat, PdfRenderResult, PdfRotation, PdfSaveResult, PdfSearchMatch, PdfSearchTextOptions, PdfSearchTextResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
 import { normalizeSafePdfExternalUrl } from './pdf-links'
 import { DEFAULT_PDF_SEARCH_MAX_HITS, MAX_PDF_SEARCH_MAX_HITS, normalizeQuadToRect } from './pdf-search'
 import { inferBlockAlign, textParagraphs } from './pdf-text-paragraphs'
@@ -7,7 +7,7 @@ import { MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_SAVE_BYTES } from './worker/wae-lim
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds, rotationMatrix } from './mupdf-geometry'
-import { journalState, pageTextAnnotations, readAnnotationRecord } from './mupdf-annotations'
+import { isAnnotationIndexFresh, journalState, pageTextAnnotations, readAnnotationRecord, readPageAnnotations } from './mupdf-annotations'
 import { graftPagesWithAnnotations } from './mupdf-graft'
 
 export interface RenderPageOptions {
@@ -341,33 +341,85 @@ export function textLayerForPage(
 const EXTRACT_TEXT_SHRINK_INTERVAL = 10
 const SEARCH_TEXT_SHRINK_INTERVAL = 10
 
-function appendWaeTextAnnotationMatches(
+function searchableAnnotationText(record: PdfAnnotationRecord): string | null {
+  if (record.type === 'text') {
+    return record.text.trim().length > 0 ? record.text : null
+  }
+  if (
+    record.type === 'highlight'
+    || record.type === 'underline'
+    || record.type === 'strikeout'
+    || record.type === 'note'
+    || record.type === 'external'
+  ) {
+    return record.contents.trim().length > 0 ? record.contents : null
+  }
+  return null
+}
+
+function isRectContainedIn(
+  inner: PdfNormalizedRect,
+  outer: PdfNormalizedRect,
+  tolerance = 0.005,
+): boolean {
+  return (
+    inner.x >= outer.x - tolerance
+    && inner.y >= outer.y - tolerance
+    && inner.x + inner.width <= outer.x + outer.width + tolerance
+    && inner.y + inner.height <= outer.y + outer.height + tolerance
+  )
+}
+
+function appendAnnotationMatches(
+  state: OpenDocumentState,
   page: InstanceType<typeof mupdf.PDFPage>,
   pageIndex: number,
   needleLower: string,
   maxHits: number,
   matches: PdfSearchMatch[],
+  pageSearchStart: number,
+  pageSearchEnd: number,
+  useCachedAnnotations: boolean,
 ): { hasText: boolean; truncated: boolean } {
-  const annotations = pageTextAnnotations(page, pageIndex)
+  const annotations = useCachedAnnotations
+    ? (state.annotationsByPage?.get(pageIndex) ?? [])
+    : readPageAnnotations(page, pageIndex, false)
   if (annotations.length === 0) return { hasText: false, truncated: false }
+  let hasText = false
   let truncated = false
   for (const annotation of annotations) {
+    const text = searchableAnnotationText(annotation)
+    if (!text) continue
     if (annotation.rect.width <= 0 || annotation.rect.height <= 0) continue
-    const haystack = annotation.text.toLowerCase()
+    hasText = true
+    let duplicateBudget = 0
+    if (annotation.type === 'external' && annotation.subtype === 'FreeText') {
+      for (let i = pageSearchStart; i < pageSearchEnd; i += 1) {
+        const existing = matches[i]!
+        if (existing.rects.length > 0 && existing.rects.every((r) => isRectContainedIn(r, annotation.rect))) {
+          duplicateBudget += 1
+        }
+      }
+    }
+    const haystack = text.toLowerCase()
     let offset = 0
     while (offset <= haystack.length - needleLower.length) {
       const found = haystack.indexOf(needleLower, offset)
       if (found < 0) break
+      offset = found + needleLower.length
+      if (duplicateBudget > 0) {
+        duplicateBudget -= 1
+        continue
+      }
       if (matches.length >= maxHits) {
         truncated = true
         break
       }
       matches.push({ pageIndex, rects: [{ ...annotation.rect }] })
-      offset = found + needleLower.length
     }
     if (truncated) break
   }
-  return { hasText: true, truncated }
+  return { hasText, truncated }
 }
 
 export function searchDocumentText(
@@ -422,6 +474,7 @@ export function searchDocumentText(
   const cachedSelectable = state.hasSelectableText
   let hasSelectableText = cachedSelectable === true
   const skipProbe = options?.skipSelectableTextProbe === true || cachedSelectable === true
+  const useCachedAnnotations = isAnnotationIndexFresh(state)
   let processedPages = 0
 
   try {
@@ -429,6 +482,7 @@ export function searchDocumentText(
       const page = state.document.loadPage(pageIndex)
       try {
         const bounds = pageBounds(page)
+        const pageSearchStart = matches.length
         const rawHits = page.search(needle, 'ignore-case')
         if (rawHits.length > 0) {
           hasSelectableText = true
@@ -447,13 +501,24 @@ export function searchDocumentText(
             matches.push({ pageIndex, rects })
           }
         }
+        const pageSearchEnd = matches.length
         if (!truncated) {
-          const waeHits = appendWaeTextAnnotationMatches(page, pageIndex, needleLower, maxHits, matches)
-          if (waeHits.hasText) {
+          const annotHits = appendAnnotationMatches(
+            state,
+            page,
+            pageIndex,
+            needleLower,
+            maxHits,
+            matches,
+            pageSearchStart,
+            pageSearchEnd,
+            useCachedAnnotations,
+          )
+          if (annotHits.hasText) {
             hasSelectableText = true
             state.hasSelectableText = true
           }
-          if (waeHits.truncated) truncated = true
+          if (annotHits.truncated) truncated = true
         }
         if (!truncated && !hasSelectableText && !skipProbe) {
           const probedThrough = state.selectableTextProbedThroughPage ?? 0
