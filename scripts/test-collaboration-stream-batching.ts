@@ -3,7 +3,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { useAgentStore } from '../src/stores/agent.store'
-import { COLLABORATION_EVENT_LIMIT } from '../src/lib/collaboration-events'
+import {
+  createStreamFlushScheduler,
+  STREAM_FLUSH_FALLBACK_MS,
+} from '../src/lib/agent-session-lifecycle'
+import {
+  COLLABORATION_EVENT_LIMIT,
+  COLLABORATION_PENDING_FLUSH_THRESHOLD,
+} from '../src/lib/collaboration-events'
 import type { AgentCollaborationEvent } from '../src/types/agent'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -287,6 +294,43 @@ function testSidebarAndChatBatchingContracts(): void {
     `Expected flushPendingCollaborationEvents() on rAF fallback, completion, finally, stop, close, and unmount (found ${flushCallCount})`,
   )
 
+  // Verify collaboration flush path mirrors single-agent hidden-state fallback timer
+  // and enforces COLLABORATION_PENDING_FLUSH_THRESHOLD to prevent unbounded background growth.
+  assert.match(
+    sidebarSrc,
+    /collaborationFlushTimerRef/,
+    'AgentSidebar must track collaborationFlushTimerRef for background fallback flushing',
+  )
+  const flushCollabStart = sidebarSrc.indexOf('const flushPendingCollaborationEvents = useCallback(')
+  const flushCollabEnd = sidebarSrc.indexOf('useEffect(() => () => {', flushCollabStart)
+  assert.ok(flushCollabStart >= 0 && flushCollabEnd > flushCollabStart, 'flushPendingCollaborationEvents block must be locatable')
+  const flushCollabBody = sidebarSrc.slice(flushCollabStart, flushCollabEnd)
+  assert.match(
+    flushCollabBody,
+    /clearTimeout\(collaborationFlushTimerRef\.current\)/,
+    'flushPendingCollaborationEvents must clear collaborationFlushTimerRef to prevent dangling timers',
+  )
+
+  const handleCollabStart = sidebarSrc.indexOf('const handleCollaborationEvent = useCallback(')
+  const handleCollabEnd = sidebarSrc.indexOf('const activeAgent =', handleCollabStart)
+  assert.ok(handleCollabStart >= 0 && handleCollabEnd > handleCollabStart, 'handleCollaborationEvent block must be locatable')
+  const handleCollabBody = sidebarSrc.slice(handleCollabStart, handleCollabEnd)
+  assert.match(
+    handleCollabBody,
+    /COLLABORATION_PENDING_FLUSH_THRESHOLD/,
+    'handleCollaborationEvent must enforce COLLABORATION_PENDING_FLUSH_THRESHOLD',
+  )
+  assert.match(
+    handleCollabBody,
+    /!isWindowEffectivelyHidden\(\)/,
+    'handleCollaborationEvent must guard rAF scheduling with !isWindowEffectivelyHidden()',
+  )
+  assert.match(
+    handleCollabBody,
+    /setTimeout\(\s*flushPendingCollaborationEvents,\s*STREAM_FLUSH_FALLBACK_MS,?\s*\)/,
+    'handleCollaborationEvent must schedule STREAM_FLUSH_FALLBACK_MS fallback timer',
+  )
+
   // Verify handleMultiAgent synthesizes run-cancelled when stopped without backend event,
   // before finally calls setActiveRunId(null)
   assert.match(
@@ -349,9 +393,121 @@ function testSidebarAndChatBatchingContracts(): void {
   }
 }
 
+function testBackgroundFallbackAndPendingFlushThreshold(): void {
+  assert.equal(
+    COLLABORATION_PENDING_FLUSH_THRESHOLD,
+    200,
+    'COLLABORATION_PENDING_FLUSH_THRESHOLD must default to 200',
+  )
+
+  resetStore()
+  const addBatch = useAgentStore.getState().addCollaborationEventBatch
+
+  let rafCalls = 0
+  let scheduledTimerCb: (() => void) | null = null
+  let scheduledDelayMs: number | null = null
+  let activeTimerId = 0
+  let clearedTimers = 0
+  let pending: AgentCollaborationEvent[] = []
+  let peakPending = 0
+  let batchFlushes = 0
+
+  const scheduler = createStreamFlushScheduler({
+    fallbackDelayMs: STREAM_FLUSH_FALLBACK_MS,
+    isHidden: () => true,
+    requestFrame: () => {
+      rafCalls += 1
+      return rafCalls
+    },
+    cancelFrame: () => {},
+    scheduleTimeout: (cb, ms) => {
+      scheduledTimerCb = cb
+      scheduledDelayMs = ms
+      activeTimerId += 1
+      return activeTimerId as unknown as ReturnType<typeof setTimeout>
+    },
+    clearScheduledTimeout: () => {
+      clearedTimers += 1
+      scheduledTimerCb = null
+    },
+    onFlush: () => {
+      if (pending.length === 0) return
+      const batch = pending
+      pending = []
+      batchFlushes += 1
+      addBatch(batch)
+    },
+  })
+
+  const enqueue = (event: AgentCollaborationEvent) => {
+    pending.push(event)
+    if (pending.length > peakPending) {
+      peakPending = pending.length
+    }
+    if (pending.length >= COLLABORATION_PENDING_FLUSH_THRESHOLD) {
+      scheduler.flushNow()
+      return
+    }
+    scheduler.schedule()
+  }
+
+  // Feed run-start + 10,000 events while window is hidden (rAF paused, timer throttled)
+  enqueue({
+    runId: 'run-bg-10k',
+    windowLabel: 'main',
+    type: 'run-start',
+    timestamp: 1,
+    content: 'Background multi-agent run',
+  })
+  for (let i = 0; i < 10_000; i++) {
+    enqueue({
+      runId: 'run-bg-10k',
+      windowLabel: 'main',
+      type: 'agent-tool',
+      timestamp: 2 + i,
+      agentId: 'agent-a',
+      tool: `tool-${i}`,
+      content: `payload-${i}`,
+    })
+  }
+
+  // 10,001 total events => 50 threshold flushes (10,000 events) + 1 trailing event waiting on fallback timer
+  assert.equal(rafCalls, 0, 'hidden window must not schedule rAF')
+  assert.ok(
+    peakPending <= COLLABORATION_PENDING_FLUSH_THRESHOLD,
+    `peak pending queue (${peakPending}) must never exceed ${COLLABORATION_PENDING_FLUSH_THRESHOLD}`,
+  )
+  assert.equal(batchFlushes, 50, '10,001 events must trigger 50 threshold batch flushes before trailing timer')
+  assert.equal(pending.length, 1, 'trailing sub-threshold event must wait for fallback timer')
+  assert.equal(scheduledDelayMs, STREAM_FLUSH_FALLBACK_MS, 'fallback timer must use STREAM_FLUSH_FALLBACK_MS')
+  assert.ok(clearedTimers > 0, 'threshold flushes must cancel superseded fallback timers')
+  assert.ok(scheduledTimerCb !== null, 'trailing event must have an active fallback timer')
+
+  // Fire fallback timer to drain trailing event without rAF
+  const fireTimer = scheduledTimerCb as () => void
+  fireTimer()
+  assert.equal(pending.length, 0, 'fallback timer must drain trailing buffered collaboration events')
+  assert.equal(batchFlushes, 51, 'fallback timer must execute final batch flush')
+
+  const stored = useAgentStore.getState().collaborationEvents
+  assert.equal(
+    stored.length,
+    COLLABORATION_EVENT_LIMIT,
+    `stored collaboration events must be strictly capped at ${COLLABORATION_EVENT_LIMIT}`,
+  )
+  assert.equal(stored[0]?.type, 'run-start', 'run-start boundary must remain protected after background flushes')
+  assert.equal(stored[1]?.type, 'events-truncated', 'events-truncated marker must follow run-start')
+  assert.equal(
+    stored[1]?.content,
+    String(10_001 - COLLABORATION_EVENT_LIMIT + 1),
+    'events-truncated marker must report exact dropped event count',
+  )
+}
+
 testBatchedCollaborationNotificationsAndCoalescing()
 testCapCollaborationEventsAppliedOncePerBatch()
 testNoOpBranchesEmitZeroNotifications()
 testSidebarAndChatBatchingContracts()
+testBackgroundFallbackAndPendingFlushThreshold()
 
 console.log('PASS: collaboration stream batching, no-op store guards, and chat memoization verified')
