@@ -619,23 +619,64 @@ function compareValuesWithOperator(operator: string, lhs: number | string, rhs: 
   }
 }
 
-function matchesExcelWildcard(text: string, pattern: string): boolean {
-  let regexSource = '^'
+const WILDCARD_STAR = -1
+const WILDCARD_QUESTION = -2
+
+export function matchesExcelWildcard(text: string, pattern: string): boolean {
+  const tokens: number[] = []
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i]
     if (ch === '~' && i + 1 < pattern.length) {
       i += 1
-      regexSource += pattern[i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const escaped = pattern[i].toLowerCase()
+      for (let j = 0; j < escaped.length; j += 1) {
+        tokens.push(escaped.charCodeAt(j))
+      }
     } else if (ch === '*') {
-      regexSource += '.*'
+      if (tokens.length === 0 || tokens[tokens.length - 1] !== WILDCARD_STAR) {
+        tokens.push(WILDCARD_STAR)
+      }
     } else if (ch === '?') {
-      regexSource += '.'
+      tokens.push(WILDCARD_QUESTION)
     } else {
-      regexSource += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const literal = ch.toLowerCase()
+      for (let j = 0; j < literal.length; j += 1) {
+        tokens.push(literal.charCodeAt(j))
+      }
     }
   }
-  regexSource += '$'
-  return new RegExp(regexSource, 'i').test(text)
+
+  const lowerText = text.toLowerCase()
+  let ti = 0
+  let pi = 0
+  let starTokenIdx = -1
+  let starTextIdx = 0
+
+  while (ti < lowerText.length) {
+    if (
+      pi < tokens.length
+      && (tokens[pi] === WILDCARD_QUESTION || tokens[pi] === lowerText.charCodeAt(ti))
+    ) {
+      ti += 1
+      pi += 1
+    } else if (pi < tokens.length && tokens[pi] === WILDCARD_STAR) {
+      starTokenIdx = pi
+      starTextIdx = ti
+      pi += 1
+    } else if (starTokenIdx !== -1) {
+      starTextIdx += 1
+      ti = starTextIdx
+      pi = starTokenIdx + 1
+    } else {
+      return false
+    }
+  }
+
+  while (pi < tokens.length && tokens[pi] === WILDCARD_STAR) {
+    pi += 1
+  }
+
+  return pi === tokens.length
 }
 
 function evaluateCustomFilterRule(
