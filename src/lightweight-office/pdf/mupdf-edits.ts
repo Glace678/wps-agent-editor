@@ -19,6 +19,7 @@ import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation
 import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect, updateTextAppearanceRect } from './mupdf-appearance'
 import { collectWaeAnnotationIds, graftPagesWithAnnotations } from './mupdf-graft'
 import { removeTargetedPageImage } from './mupdf-image-delete'
+import { collectPrunedOutlines, pruneAcroFormForKeptPages, writePrunedOutlines } from './mupdf-content'
 
 /**
  * Temporarily detach all pre-existing `/Annots` entries on a page while running
@@ -815,6 +816,156 @@ export function insertBlankPage(
   invalidateAnnotationIndex(state)
 }
 
+const MAX_ACTION_CHAIN_DEPTH = 32
+
+function isDanglingDestArray(
+  destObj: InstanceType<typeof mupdf.PDFObject>,
+  deletedPageIndirects: ReadonlySet<number>,
+): boolean {
+  if (!destObj.isArray() || destObj.length === 0) {
+    return false
+  }
+  return withPdfHandles((own) => {
+    const first = own(destObj.get(0))
+    return first.isIndirect() && deletedPageIndirects.has(first.asIndirect())
+  })
+}
+
+function isDanglingGoToAction(
+  actionObj: InstanceType<typeof mupdf.PDFObject>,
+  deletedPageIndirects: ReadonlySet<number>,
+): boolean {
+  return withPdfHandles((own) => {
+    const subtype = own(actionObj.get('S'))
+    if (!subtype.isName() || subtype.asName() !== 'GoTo') {
+      return false
+    }
+    const dest = own(actionObj.get('D'))
+    return isDanglingDestArray(dest, deletedPageIndirects)
+  })
+}
+
+function pruneActionNextInPlace(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  actionObj: InstanceType<typeof mupdf.PDFObject>,
+  deletedPageIndirects: ReadonlySet<number>,
+  visited: Set<number>,
+  depth: number,
+): void {
+  if (depth >= MAX_ACTION_CHAIN_DEPTH) {
+    return
+  }
+  withPdfHandles((own) => {
+    const nextObj = own(actionObj.get('Next'))
+    if (nextObj.isNull()) {
+      return
+    }
+    if (nextObj.isDictionary()) {
+      const replacement = pruneActionNode(doc, nextObj, deletedPageIndirects, visited, depth + 1, own)
+      if (replacement === null) {
+        actionObj.delete('Next')
+      } else if (replacement !== nextObj) {
+        actionObj.put('Next', replacement)
+      }
+      return
+    }
+    if (nextObj.isArray()) {
+      const newNext = own(doc.newArray())
+      let changed = false
+      for (let i = 0; i < nextObj.length; i += 1) {
+        const entry = own(nextObj.get(i))
+        if (entry.isDictionary()) {
+          const replacement = pruneActionNode(doc, entry, deletedPageIndirects, visited, depth + 1, own)
+          if (replacement === null) {
+            changed = true
+          } else {
+            if (replacement !== entry) {
+              changed = true
+            }
+            newNext.push(replacement)
+          }
+        } else {
+          newNext.push(entry)
+        }
+      }
+      if (changed) {
+        if (newNext.length > 0) {
+          actionObj.put('Next', newNext)
+        } else {
+          actionObj.delete('Next')
+        }
+      }
+    }
+  })
+}
+
+function pruneActionNode(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  actionObj: InstanceType<typeof mupdf.PDFObject>,
+  deletedPageIndirects: ReadonlySet<number>,
+  visited: Set<number>,
+  depth: number,
+  own: <V extends { destroy(): void }>(handle: V) => V,
+): InstanceType<typeof mupdf.PDFObject> | null {
+  if (depth >= MAX_ACTION_CHAIN_DEPTH || !actionObj.isDictionary()) {
+    return null
+  }
+  const indirect = actionObj.isIndirect() ? actionObj.asIndirect() : null
+  if (indirect !== null) {
+    if (visited.has(indirect)) {
+      return null
+    }
+    visited.add(indirect)
+  }
+  try {
+    pruneActionNextInPlace(doc, actionObj, deletedPageIndirects, visited, depth)
+    if (!isDanglingGoToAction(actionObj, deletedPageIndirects)) {
+      return actionObj
+    }
+    const survivingNext = own(actionObj.get('Next'))
+    if (survivingNext.isDictionary()) {
+      return survivingNext
+    }
+    if (survivingNext.isArray() && survivingNext.length > 0) {
+      const firstSurviving = own(survivingNext.get(0))
+      if (firstSurviving.isDictionary()) {
+        return firstSurviving
+      }
+    }
+    return null
+  } finally {
+    if (indirect !== null) {
+      visited.delete(indirect)
+    }
+  }
+}
+
+function pruneDanglingLinkAnnotation(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  annot: InstanceType<typeof mupdf.PDFObject>,
+  deletedPageIndirects: ReadonlySet<number>,
+): void {
+  withPdfHandles((own) => {
+    const subtype = own(annot.get('Subtype'))
+    if (!subtype.isName() || subtype.asName() !== 'Link') {
+      return
+    }
+    const dest = own(annot.get('Dest'))
+    if (isDanglingDestArray(dest, deletedPageIndirects)) {
+      annot.delete('Dest')
+    }
+    const action = own(annot.get('A'))
+    if (action.isDictionary()) {
+      const replacement = pruneActionNode(doc, action, deletedPageIndirects, new Set(), 0, own)
+      if (replacement === null) {
+        annot.delete('A')
+      } else if (replacement !== action) {
+        annot.put('A', replacement)
+      }
+    }
+  })
+}
+
 export function deletePages(
   state: OpenDocumentState,
   pageIndices: number[],
@@ -837,10 +988,62 @@ export function deletePages(
   if (unique.length >= count) {
     throw new PdfWorkerError('cannot-delete-last-page', 'Cannot delete the last remaining page of a PDF document')
   }
+
+  const keptPageIndices: number[] = []
+  for (let i = 0; i < count; i += 1) {
+    if (!seen.has(i)) {
+      keptPageIndices.push(i)
+    }
+  }
+  const prunedOutlines = collectPrunedOutlines(state.document, keptPageIndices)
+  const deletedPageIndirects = new Set<number>()
+  for (const pageIndex of unique) {
+    withPdfHandles((own) => {
+      const pageObj = own(state.document.findPage(pageIndex))
+      if (pageObj.isIndirect()) {
+        deletedPageIndirects.add(pageObj.asIndirect())
+      }
+    })
+  }
+
   unique.sort((a, b) => b - a)
   for (const pageIndex of unique) {
     state.document.deletePage(pageIndex)
   }
+
+  withPdfHandles((own) => {
+    const trailer = own(state.document.getTrailer())
+    const root = own(trailer.get('Root'))
+    if (root.isDictionary() && prunedOutlines.hadOutlines) {
+      writePrunedOutlines(state.document, root, prunedOutlines.nodes)
+    }
+
+    const keptAnnotIndirects = new Set<number>()
+    const remainingCount = state.document.countPages()
+    for (let pageIndex = 0; pageIndex < remainingCount; pageIndex += 1) {
+      withPdfHandles((ownPage) => {
+        const pageObj = ownPage(state.document.findPage(pageIndex))
+        const annots = ownPage(pageObj.get('Annots'))
+        if (!annots.isArray()) {
+          return
+        }
+        for (let i = 0; i < annots.length; i += 1) {
+          const annot = ownPage(annots.get(i))
+          if (annot.isIndirect()) {
+            keptAnnotIndirects.add(annot.asIndirect())
+          }
+          if (deletedPageIndirects.size > 0 && annot.isDictionary()) {
+            pruneDanglingLinkAnnotation(state.document, annot, deletedPageIndirects)
+          }
+        }
+      })
+    }
+
+    if (root.isDictionary()) {
+      pruneAcroFormForKeptPages(state.document, root, keptAnnotIndirects)
+    }
+  })
+
   invalidateAnnotationIndex(state)
 }
 
