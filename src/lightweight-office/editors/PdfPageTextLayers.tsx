@@ -37,7 +37,7 @@ export function PdfSelectableTextLayer({
       style={{
         pointerEvents: interactive ? 'auto' : 'none',
         cursor: interactive ? 'text' : 'default',
-        userSelect: canCopy ? undefined : 'none',
+        userSelect: interactive ? undefined : 'none',
       }}
       onCopy={(event) => {
         if (!canCopy) {
@@ -61,7 +61,7 @@ export function PdfSelectableTextLayer({
               data-pdf-text-angle={line.angle !== undefined ? String(line.angle) : undefined}
               className={cn(
                 'absolute whitespace-pre text-transparent [&::selection]:bg-blue-600/25',
-                canCopy ? 'select-text' : 'select-none',
+                interactive ? 'select-text' : 'select-none',
                 documentSelected && canCopy && 'bg-blue-600/25',
               )}
               style={{
