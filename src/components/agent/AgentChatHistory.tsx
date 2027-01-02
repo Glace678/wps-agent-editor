@@ -96,6 +96,16 @@ interface AgentChatHistoryRowProps {
   onSelect: (conversationId: string) => void
 }
 
+function renderHistoryRowIcon(isLoading: boolean, archived: boolean) {
+  if (isLoading) {
+    return <Loader2 className="h-3.5 w-3.5 animate-spin" />
+  }
+  if (archived) {
+    return <Archive className="h-3.5 w-3.5" />
+  }
+  return <MessageSquare className="h-3.5 w-3.5" />
+}
+
 const AgentChatHistoryRow = memo(function AgentChatHistoryRow({
   id,
   title,
@@ -127,11 +137,7 @@ const AgentChatHistoryRow = memo(function AgentChatHistoryRow({
           ? 'bg-foreground/5 text-foreground'
           : 'bg-primary/10 text-primary',
       )}>
-        {isLoading
-          ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          : archived
-            ? <Archive className="h-3.5 w-3.5" />
-            : <MessageSquare className="h-3.5 w-3.5" />}
+        {renderHistoryRowIcon(isLoading, archived)}
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-1.5">

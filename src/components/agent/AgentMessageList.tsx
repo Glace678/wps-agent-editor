@@ -43,6 +43,19 @@ const MESSAGE_BUBBLE_STYLE: CSSProperties = {
   containIntrinsicSize: 'auto 88px',
 }
 
+function getCacheBadgeTone(hitRate: number, cacheWriteTokens: number): string {
+  if (hitRate >= 0.5) {
+    return 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+  }
+  if (hitRate > 0) {
+    return 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+  }
+  if (cacheWriteTokens > 0) {
+    return 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400'
+  }
+  return 'border-border/70 bg-muted/50 text-muted-foreground'
+}
+
 // Stream updates replace just their target message. Finished rows retain their object identity.
 const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, t }: BubbleProps) {
   const isUser = msg.role === 'user'
@@ -154,13 +167,7 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
             write: cacheWriteTokens,
             miss: cacheMissTokens,
           })
-          const badgeTone = hitRate >= 0.5
-            ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-            : hitRate > 0
-              ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400'
-              : cacheWriteTokens > 0
-                ? 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400'
-                : 'border-border/70 bg-muted/50 text-muted-foreground'
+          const badgeTone = getCacheBadgeTone(hitRate, cacheWriteTokens)
           const badgeText = hitRate === 0 && cacheWriteTokens > 0
             ? t('agentUi.cacheWarmedBadge')
             : t('agentUi.cacheBadge', { rate: rateText })
