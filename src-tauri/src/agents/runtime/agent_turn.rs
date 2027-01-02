@@ -108,6 +108,7 @@ pub async fn run_agent_chat(
 
     let mut executed_tools = Vec::new();
     let mut run_read_cache = RunReadCache::default();
+    let mut provider_message_rounds: Vec<Option<usize>> = vec![None; provider_messages.len()];
     let mut total_usage = AgentCacheUsage::default();
     let mut response_text = String::new();
     for round in 0..=MAX_TOOL_ROUNDS {
@@ -435,13 +436,22 @@ pub async fn run_agent_chat(
             content: response_text.clone(),
             reasoning_content: round_reasoning,
         });
+        provider_message_rounds.push(None);
         provider_messages.push(ProviderMessage::new(
             "user",
             format!(
                 "The host executed your requested tools. Continue from these authoritative results and do not claim anything beyond them:\n{tool_context}"
             ),
         ));
-        enforce_provider_request_budget(&mut provider_messages, MAX_REQUEST_CHARS);
+        provider_message_rounds.push(Some(round + 1));
+        let evicted_rounds = enforce_provider_request_budget_with_rounds(
+            &mut provider_messages,
+            &mut provider_message_rounds,
+            MAX_REQUEST_CHARS,
+        );
+        if !evicted_rounds.is_empty() {
+            run_read_cache.invalidate_rounds(&evicted_rounds);
+        }
     }
 
     let result = AgentTaskResult::from_agent(
@@ -645,6 +655,61 @@ const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
 ];
 
 const MAX_READ_CACHE_SUMMARY_CHARS: usize = 240;
+const MAX_READ_CACHE_ENTRIES: usize = 256;
+const ACTIVE_DOC_BUCKET_KEY: &str = "__active__";
+
+fn extract_raw_doc_path(args: &Map<String, Value>) -> Option<&str> {
+    args.get("targetPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            args.get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn normalize_doc_path_key(raw_path: &str) -> String {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return ACTIVE_DOC_BUCKET_KEY.to_owned();
+    }
+    if let Ok(canonical) = std::fs::canonicalize(trimmed) {
+        return crate::files::path_key(dunce::simplified(&canonical));
+    }
+    let unified = trimmed.replace('\\', "/");
+    let mut normalized = PathBuf::new();
+    for component in Path::new(&unified).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let key = crate::files::path_key(&normalized);
+    if key.is_empty() {
+        ACTIVE_DOC_BUCKET_KEY.to_owned()
+    } else {
+        key
+    }
+}
+
+fn doc_bucket_key_from_args(args: &Map<String, Value>) -> String {
+    extract_raw_doc_path(args)
+        .map(normalize_doc_path_key)
+        .unwrap_or_else(|| ACTIVE_DOC_BUCKET_KEY.to_owned())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DocVersionKey {
@@ -782,8 +847,17 @@ impl CanonicalReadQuery {
             .filter(|m| !m.trim().is_empty())
             .unwrap_or("slice");
         normalized.insert("mode".to_owned(), Value::String(mode.to_owned()));
+        normalized.insert(
+            "docKey".to_owned(),
+            Value::String(doc_bucket_key_from_args(args)),
+        );
         for (key, value) in args {
-            if key == "expectedVersion" || key == "mode" || value.is_null() {
+            if key == "expectedVersion"
+                || key == "mode"
+                || key == "targetPath"
+                || key == "path"
+                || value.is_null()
+            {
                 continue;
             }
             normalized.insert(key.clone(), value.clone());
@@ -798,6 +872,7 @@ struct ReadSummaryRef {
     doc_version: Value,
     summary: String,
     ref_round: usize,
+    inserted_seq: u64,
 }
 
 enum ReadCacheLookup {
@@ -822,13 +897,15 @@ fn summarize_read_result(result: &Value) -> String {
 
 #[derive(Default)]
 struct RunReadCache {
-    current_doc_version: Option<(DocVersionKey, Value)>,
-    entries: HashMap<(DocVersionKey, CanonicalReadQuery), ReadSummaryRef>,
+    doc_versions: HashMap<String, (DocVersionKey, Value)>,
+    entries: HashMap<(String, DocVersionKey, CanonicalReadQuery), ReadSummaryRef>,
+    insert_seq: u64,
 }
 
 impl RunReadCache {
     fn lookup(&self, args: &Map<String, Value>) -> ReadCacheLookup {
-        let Some((current_key, current_val)) = &self.current_doc_version else {
+        let doc_key = doc_bucket_key_from_args(args);
+        let Some((current_key, current_val)) = self.doc_versions.get(&doc_key) else {
             return ReadCacheLookup::Miss;
         };
         if let Some(expected_raw) = args.get("expectedVersion").filter(|v| !v.is_null()) {
@@ -842,7 +919,7 @@ impl RunReadCache {
             }
         }
         let query = CanonicalReadQuery::from_args(args);
-        if let Some(entry) = self.entries.get(&(current_key.clone(), query)) {
+        if let Some(entry) = self.entries.get(&(doc_key, current_key.clone(), query)) {
             return ReadCacheLookup::Hit(json!({
                 "success": true,
                 "deduplicated": true,
@@ -860,12 +937,18 @@ impl RunReadCache {
         result: &Value,
         round_one_based: usize,
     ) {
+        let doc_key = doc_bucket_key_from_args(args);
         if result.get("errorCode").and_then(Value::as_str) == Some("STALE_VERSION") {
-            self.entries.clear();
+            self.entries.retain(|(bucket, _, _), _| bucket != &doc_key);
             if let Some(current_val) = result.get("currentVersion") {
                 if let Some(key) = DocVersionKey::from_value(current_val) {
-                    self.current_doc_version = Some((key, current_val.clone()));
+                    self.doc_versions
+                        .insert(doc_key, (key, current_val.clone()));
+                } else {
+                    self.doc_versions.remove(&doc_key);
                 }
+            } else {
+                self.doc_versions.remove(&doc_key);
             }
             return;
         }
@@ -880,26 +963,58 @@ impl RunReadCache {
             return;
         };
         let version_changed = self
-            .current_doc_version
-            .as_ref()
+            .doc_versions
+            .get(&doc_key)
             .is_some_and(|(prev_key, _)| prev_key != &version_key);
         if version_changed {
-            self.entries.clear();
+            self.entries.retain(|(bucket, _, _), _| bucket != &doc_key);
         }
-        self.current_doc_version = Some((version_key.clone(), version_val.clone()));
+        self.doc_versions
+            .insert(doc_key.clone(), (version_key.clone(), version_val.clone()));
         let query = CanonicalReadQuery::from_args(args);
+        let entry_key = (doc_key, version_key, query);
+        if !self.entries.contains_key(&entry_key) && self.entries.len() >= MAX_READ_CACHE_ENTRIES {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| (entry.ref_round, entry.inserted_seq))
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.insert_seq = self.insert_seq.wrapping_add(1);
         self.entries.insert(
-            (version_key, query),
+            entry_key,
             ReadSummaryRef {
                 doc_version: version_val,
                 summary: summarize_read_result(result),
                 ref_round: round_one_based,
+                inserted_seq: self.insert_seq,
             },
         );
+        if self.doc_versions.len() > MAX_READ_CACHE_ENTRIES {
+            let active_buckets: HashSet<&str> = self
+                .entries
+                .keys()
+                .map(|(bucket, _, _)| bucket.as_str())
+                .collect();
+            self.doc_versions
+                .retain(|bucket, _| active_buckets.contains(bucket.as_str()));
+        }
+    }
+
+    fn invalidate_rounds(&mut self, evicted_rounds: &[usize]) {
+        if evicted_rounds.is_empty() {
+            return;
+        }
+        let evicted: HashSet<usize> = evicted_rounds.iter().copied().collect();
+        self.entries
+            .retain(|_, entry| !evicted.contains(&entry.ref_round));
     }
 
     fn invalidate(&mut self) {
-        self.current_doc_version = None;
+        self.doc_versions.clear();
         self.entries.clear();
     }
 }
@@ -1244,10 +1359,30 @@ fn provider_message_chars(message: &ProviderMessage) -> usize {
 const REQUEST_BUDGET_LOW_WATERMARK_NUM: usize = 65;
 const REQUEST_BUDGET_LOW_WATERMARK_DEN: usize = 100;
 
+#[cfg(test)]
 fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_chars: usize) {
+    let mut rounds = vec![None; messages.len()];
+    let _ = enforce_provider_request_budget_with_rounds(messages, &mut rounds, max_chars);
+}
+
+fn record_evicted_round(evicted_rounds: &mut Vec<usize>, round: Option<usize>) {
+    if let Some(round_one_based) = round {
+        if !evicted_rounds.contains(&round_one_based) {
+            evicted_rounds.push(round_one_based);
+        }
+    }
+}
+
+fn enforce_provider_request_budget_with_rounds(
+    messages: &mut Vec<ProviderMessage>,
+    message_rounds: &mut Vec<Option<usize>>,
+    max_chars: usize,
+) -> Vec<usize> {
+    message_rounds.resize(messages.len(), None);
+    let mut evicted_rounds = Vec::new();
     let mut total_chars: usize = messages.iter().map(provider_message_chars).sum();
     if total_chars <= max_chars {
-        return;
+        return evicted_rounds;
     }
 
     let low_watermark_chars = (max_chars.saturating_mul(REQUEST_BUDGET_LOW_WATERMARK_NUM)
@@ -1273,6 +1408,7 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         };
         let drop_index = search_from + relative_drop;
         let removed = messages.remove(drop_index);
+        record_evicted_round(&mut evicted_rounds, message_rounds.remove(drop_index));
         total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
         // If we dropped an intermediate assistant turn and its paired tool-result
         // user turn is also before the protected tail, drop it together when still
@@ -1281,6 +1417,7 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
             let protected_start = messages.len().saturating_sub(2);
             if drop_index < protected_start && messages[drop_index].role == "user" {
                 let paired = messages.remove(drop_index);
+                record_evicted_round(&mut evicted_rounds, message_rounds.remove(drop_index));
                 total_chars = total_chars.saturating_sub(provider_message_chars(&paired));
             }
         }
@@ -1300,48 +1437,61 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
             break;
         }
         let removed = messages.remove(first_non_system);
+        record_evicted_round(&mut evicted_rounds, message_rounds.remove(first_non_system));
         total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
     }
 
     if total_chars <= max_chars {
-        return;
+        return evicted_rounds;
     }
 
     // 2. If still over budget after pruning intermediate rounds, trim the
     // latest assistant turn (reasoning first, then content), then any earlier
     // opening user prompt, and finally the latest user tool-result turn.
     let protected_start = messages.len().saturating_sub(2);
-    for message in messages.iter_mut().skip(protected_start) {
+    for (idx, message) in messages.iter_mut().enumerate().skip(protected_start) {
         if total_chars <= max_chars {
             break;
         }
         if message.role != "assistant" {
             continue;
         }
+        let before = total_chars;
         trim_message_to_budget(message, &mut total_chars, max_chars);
-    }
-
-    if total_chars > max_chars {
-        for message in messages.iter_mut().take(protected_start) {
-            if total_chars <= max_chars {
-                break;
-            }
-            if message.role == "system" {
-                continue;
-            }
-            trim_message_to_budget(message, &mut total_chars, max_chars);
+        if total_chars < before {
+            record_evicted_round(&mut evicted_rounds, message_rounds[idx]);
         }
     }
 
     if total_chars > max_chars {
-        for message in messages.iter_mut().skip(protected_start) {
+        for (idx, message) in messages.iter_mut().enumerate().take(protected_start) {
             if total_chars <= max_chars {
                 break;
             }
             if message.role == "system" {
                 continue;
             }
+            let before = total_chars;
             trim_message_to_budget(message, &mut total_chars, max_chars);
+            if total_chars < before {
+                record_evicted_round(&mut evicted_rounds, message_rounds[idx]);
+            }
+        }
+    }
+
+    if total_chars > max_chars {
+        for (idx, message) in messages.iter_mut().enumerate().skip(protected_start) {
+            if total_chars <= max_chars {
+                break;
+            }
+            if message.role == "system" {
+                continue;
+            }
+            let before = total_chars;
+            trim_message_to_budget(message, &mut total_chars, max_chars);
+            if total_chars < before {
+                record_evicted_round(&mut evicted_rounds, message_rounds[idx]);
+            }
         }
     }
 
@@ -1364,6 +1514,7 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         }
         if messages[idx].role == "user" && remaining_users <= 1 {
             messages[idx].content = "[truncated]".to_owned();
+            record_evicted_round(&mut evicted_rounds, message_rounds[idx]);
             idx += 1;
             continue;
         }
@@ -1371,6 +1522,7 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
             remaining_users = remaining_users.saturating_sub(1);
         }
         messages.remove(idx);
+        record_evicted_round(&mut evicted_rounds, message_rounds.remove(idx));
     }
     while let Some(first_non_system) = messages.iter().position(|message| message.role != "system")
     {
@@ -1384,7 +1536,10 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
             break;
         }
         messages.remove(first_non_system);
+        record_evicted_round(&mut evicted_rounds, message_rounds.remove(first_non_system));
     }
+
+    evicted_rounds
 }
 
 fn trim_message_to_budget(
@@ -2139,5 +2294,316 @@ mod tests {
             cache.lookup(&outline_query),
             ReadCacheLookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn run_read_cache_buckets_by_normalized_path_and_prevents_cross_doc_stale_version() {
+        let mut cache = RunReadCache::default();
+        let doc_a_query: Map<String, Value> = serde_json::from_value(json!({
+            "targetPath": "/workspace/reports/doc_a.docx",
+            "startBlock": 1,
+            "endBlock": 20
+        }))
+        .unwrap();
+        let doc_a_alias_query: Map<String, Value> = serde_json::from_value(json!({
+            "path": "/workspace/reports/./sub/../doc_a.docx",
+            "startBlock": 1,
+            "endBlock": 20,
+            "mode": "slice"
+        }))
+        .unwrap();
+        let doc_b_query: Map<String, Value> = serde_json::from_value(json!({
+            "targetPath": "/workspace/reports/doc_b.docx",
+            "startBlock": 1,
+            "endBlock": 20
+        }))
+        .unwrap();
+        let doc_b_win_alias_query: Map<String, Value> = serde_json::from_value(json!({
+            "path": "/workspace\\reports\\doc_b.docx",
+            "startBlock": 1,
+            "endBlock": 20
+        }))
+        .unwrap();
+
+        let doc_a_result = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 1, "revision": 10 },
+            "content": "Doc A section 1 full content",
+        });
+        let doc_b_result = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 2, "revision": 3 },
+            "content": "Doc B section 1 full content",
+        });
+
+        // Cold reads populate two independent document buckets.
+        assert!(matches!(cache.lookup(&doc_a_query), ReadCacheLookup::Miss));
+        cache.record_read_result(&doc_a_query, &doc_a_result, 1);
+        assert!(matches!(cache.lookup(&doc_b_query), ReadCacheLookup::Miss));
+        cache.record_read_result(&doc_b_query, &doc_b_result, 2);
+
+        // Alternating repeat reads across both documents (1600 lookups) achieve 100% hit rate.
+        let mut hits = 0usize;
+        for step in 0..800 {
+            let query_a = if step % 2 == 0 {
+                &doc_a_query
+            } else {
+                &doc_a_alias_query
+            };
+            if matches!(cache.lookup(query_a), ReadCacheLookup::Hit(_)) {
+                hits += 1;
+            }
+            let query_b = if step % 2 == 0 {
+                &doc_b_query
+            } else {
+                &doc_b_win_alias_query
+            };
+            if matches!(cache.lookup(query_b), ReadCacheLookup::Hit(_)) {
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 1600, "alternating two-doc repeat reads must hit 100%");
+
+        // Cross-document valid expectedVersion checks must never false-positive STALE_VERSION (0/10).
+        let mut false_stale = 0usize;
+        for i in 0..10 {
+            let query = if i % 2 == 0 {
+                serde_json::from_value(json!({
+                    "targetPath": "/workspace/reports/doc_a.docx",
+                    "startBlock": 1,
+                    "endBlock": 20,
+                    "expectedVersion": { "documentGeneration": 1, "revision": 10 }
+                }))
+                .unwrap()
+            } else {
+                serde_json::from_value(json!({
+                    "path": "/workspace/reports/doc_b.docx",
+                    "startBlock": 1,
+                    "endBlock": 20,
+                    "expectedVersion": { "documentGeneration": 2, "revision": 3 }
+                }))
+                .unwrap()
+            };
+            match cache.lookup(&query) {
+                ReadCacheLookup::Hit(_) => {}
+                ReadCacheLookup::StaleVersion { .. } => false_stale += 1,
+                ReadCacheLookup::Miss => panic!("expected cached hit for valid expectedVersion"),
+            }
+        }
+        assert_eq!(false_stale, 0);
+
+        // True stale expectedVersion on Doc A still fails closed with Doc A's version.
+        let stale_doc_a: Map<String, Value> = serde_json::from_value(json!({
+            "targetPath": "/workspace/reports/doc_a.docx",
+            "startBlock": 1,
+            "endBlock": 20,
+            "expectedVersion": { "documentGeneration": 1, "revision": 9 }
+        }))
+        .unwrap();
+        match cache.lookup(&stale_doc_a) {
+            ReadCacheLookup::StaleVersion { current_version } => {
+                assert_eq!(current_version["revision"], 10);
+            }
+            _ => panic!("expected stale version on Doc A"),
+        }
+
+        // Advancing Doc A's version clears only Doc A's entries and keeps Doc B's entries intact.
+        let doc_a_outline: Map<String, Value> = serde_json::from_value(json!({
+            "targetPath": "/workspace/reports/doc_a.docx",
+            "mode": "outline"
+        }))
+        .unwrap();
+        let doc_a_v11 = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 1, "revision": 11 },
+            "content": "Doc A updated outline",
+        });
+        cache.record_read_result(&doc_a_outline, &doc_a_v11, 3);
+        assert!(matches!(cache.lookup(&doc_a_query), ReadCacheLookup::Miss));
+        assert!(matches!(
+            cache.lookup(&doc_a_outline),
+            ReadCacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            cache.lookup(&doc_b_query),
+            ReadCacheLookup::Hit(_)
+        ));
+
+        // Entry cap bounds cache size to MAX_READ_CACHE_ENTRIES.
+        for idx in 0..(MAX_READ_CACHE_ENTRIES + 32) {
+            let q: Map<String, Value> = serde_json::from_value(json!({
+                "targetPath": format!("/workspace/batch/doc_{idx}.docx"),
+                "startBlock": idx,
+                "endBlock": idx + 1
+            }))
+            .unwrap();
+            let res = json!({
+                "success": true,
+                "docVersion": { "revision": 1 },
+                "content": format!("Batch doc {idx}"),
+            });
+            cache.record_read_result(&q, &res, idx + 1);
+        }
+        assert!(cache.entries.len() <= MAX_READ_CACHE_ENTRIES);
+        assert!(cache.doc_versions.len() <= MAX_READ_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn provider_request_budget_eviction_invalidates_run_read_cache_rounds_and_preserves_prefix_cache_rate(
+    ) {
+        // 1. Verify 10/10 re-reads of budget-evicted rounds miss cache to fetch full content
+        // instead of returning a 240-char ReadSummaryRef lock-in.
+        let mut lock_ins = 0usize;
+        for trial in 0..10 {
+            let max_chars = 1_000usize;
+            let mut cache = RunReadCache::default();
+            let mut messages = vec![
+                ProviderMessage::new("system", "sys-prompt"),
+                ProviderMessage::new("user", "compare sections across rounds"),
+            ];
+            let mut message_rounds: Vec<Option<usize>> = vec![None; messages.len()];
+
+            let round_1_query: Map<String, Value> = serde_json::from_value(json!({
+                "targetPath": format!("/workspace/trial_{trial}.docx"),
+                "startBlock": 1,
+                "endBlock": 20
+            }))
+            .unwrap();
+            let round_1_result = json!({
+                "success": true,
+                "docVersion": { "documentGeneration": 1, "revision": 1 },
+                "content": "Full document section text ".repeat(40),
+            });
+            cache.record_read_result(&round_1_query, &round_1_result, 1);
+
+            let mut latest_query = round_1_query.clone();
+            let mut evicted_round_1 = false;
+            for round_one_based in 1..=12usize {
+                if round_one_based > 1 {
+                    latest_query = serde_json::from_value(json!({
+                        "targetPath": format!("/workspace/trial_{trial}.docx"),
+                        "startBlock": round_one_based * 10,
+                        "endBlock": round_one_based * 10 + 9
+                    }))
+                    .unwrap();
+                    cache.record_read_result(&latest_query, &round_1_result, round_one_based);
+                }
+                messages.push(ProviderMessage::new(
+                    "assistant",
+                    format!("a{round_one_based:02}:{}", "x".repeat(60)),
+                ));
+                message_rounds.push(None);
+                messages.push(ProviderMessage::new(
+                    "user",
+                    format!("u{round_one_based:02}:{}", "y".repeat(60)),
+                ));
+                message_rounds.push(Some(round_one_based));
+
+                let evicted = enforce_provider_request_budget_with_rounds(
+                    &mut messages,
+                    &mut message_rounds,
+                    max_chars,
+                );
+                cache.invalidate_rounds(&evicted);
+                if evicted.contains(&1) {
+                    evicted_round_1 = true;
+                    break;
+                }
+            }
+
+            assert!(
+                evicted_round_1,
+                "trial {trial}: expected 65% low-watermark pruning to evict round 1"
+            );
+            // Re-reading evicted round 1 slice must Miss so the model fetches full text.
+            if !matches!(cache.lookup(&round_1_query), ReadCacheLookup::Miss) {
+                lock_ins += 1;
+            }
+            // Most recent retained round must still Hit.
+            assert!(
+                matches!(cache.lookup(&latest_query), ReadCacheLookup::Hit(_)),
+                "trial {trial}: retained latest round should still hit RunReadCache"
+            );
+        }
+        assert_eq!(
+            lock_ins, 0,
+            "evicted round slices must miss cache 10/10 times"
+        );
+
+        // 2. Verify 20-round prefix cache hit rate stays >= 89.8% under 65% low-watermark hysteresis
+        // and that round-tracked budget enforcement matches baseline behavior byte-for-byte.
+        let max_chars = 100_000usize;
+        let mut messages = vec![
+            ProviderMessage::new("system", "S".repeat(20_000)),
+            ProviderMessage::new("user", "U".repeat(4_000)),
+        ];
+        let mut baseline_messages = messages.clone();
+        let mut message_rounds: Vec<Option<usize>> = vec![None; messages.len()];
+        let mut total_reusable_prefix_chars = 0usize;
+        let mut cached_prefix_chars = 0usize;
+        let mut compaction_count = 0usize;
+        let mut prev_messages: Vec<ProviderMessage> = Vec::new();
+
+        for round_one_based in 1..=20usize {
+            if !prev_messages.is_empty() {
+                let prev_chars: usize = prev_messages.iter().map(provider_message_chars).sum();
+                total_reusable_prefix_chars += prev_chars;
+                let matched_prefix: usize = prev_messages
+                    .iter()
+                    .zip(messages.iter())
+                    .take_while(|(a, b)| {
+                        a.role == b.role
+                            && a.content == b.content
+                            && a.reasoning_content == b.reasoning_content
+                    })
+                    .map(|(_, msg)| provider_message_chars(msg))
+                    .sum();
+                cached_prefix_chars += matched_prefix;
+            }
+            prev_messages = messages.clone();
+
+            let assistant_msg = ProviderMessage::new(
+                "assistant",
+                format!("a{round_one_based:02}:{}", "x".repeat(2_996)),
+            );
+            let user_msg = ProviderMessage::new(
+                "user",
+                format!("u{round_one_based:02}:{}", "y".repeat(2_996)),
+            );
+            messages.push(assistant_msg.clone());
+            message_rounds.push(None);
+            messages.push(user_msg.clone());
+            message_rounds.push(Some(round_one_based));
+            let evicted = enforce_provider_request_budget_with_rounds(
+                &mut messages,
+                &mut message_rounds,
+                max_chars,
+            );
+            if !evicted.is_empty() {
+                compaction_count += 1;
+            }
+
+            baseline_messages.push(assistant_msg);
+            baseline_messages.push(user_msg);
+            enforce_provider_request_budget(&mut baseline_messages, max_chars);
+
+            assert_eq!(messages.len(), message_rounds.len());
+            assert_eq!(messages.len(), baseline_messages.len());
+            for (actual, expected) in messages.iter().zip(baseline_messages.iter()) {
+                assert_eq!(actual.role, expected.role);
+                assert_eq!(actual.content, expected.content);
+                assert_eq!(actual.reasoning_content, expected.reasoning_content);
+            }
+        }
+
+        assert!(
+            compaction_count >= 1,
+            "20-round fixture should exercise at least one 65% low-watermark compaction"
+        );
+        let hit_rate = cached_prefix_chars as f64 / total_reusable_prefix_chars as f64;
+        assert!(
+            hit_rate >= 0.898,
+            "20-round prefix cache hit rate {hit_rate:.4} fell below 89.8%"
+        );
     }
 }
