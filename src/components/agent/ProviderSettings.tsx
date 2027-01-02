@@ -521,7 +521,10 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     apiDocumentation: t('providerSettings.apiDocumentation'),
   }), [selectedEnvVariables, t])
 
-  const dialogRef = useModalDialog<HTMLDivElement>({ onClose })
+  const dialogRef = useModalDialog<HTMLDivElement>({
+    onClose,
+    closeOnEsc: !isCustomModelMenuOpen,
+  })
 
   const renderDetailContent = () => {
     if (showCustomForm) {

@@ -7,6 +7,23 @@ import { isImeComposing } from './ime'
 // role="dialog" aria-modal="true" on the container.
 
 export const OPEN_MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]'
+const RADIX_POPPER_SELECTOR = '[data-radix-popper-content-wrapper]'
+
+function isNodeInsideOpenRadixPopper(node: EventTarget | Node | null): boolean {
+  const element = node instanceof Element
+    ? node
+    : node instanceof Node
+      ? node.parentElement
+      : null
+  if (!element) return false
+  const wrapper = element.closest(RADIX_POPPER_SELECTOR)
+  if (!wrapper || !wrapper.isConnected || wrapper.closest('[hidden], [inert]')) return false
+  const statefulContent = Array.from(wrapper.children).find((child) => child.hasAttribute('data-state'))
+  if (statefulContent?.getAttribute('data-state') === 'closed') {
+    return false
+  }
+  return true
+}
 
 /** True when any modal dialog (`role="dialog" aria-modal="true"`) is mounted in the document. */
 export function hasOpenModalDialog(): boolean {
@@ -139,6 +156,14 @@ export function useModalDialog<T extends HTMLElement>(
         if (event.target instanceof Element && event.target.closest('[data-shortcut-recorder]')) {
           return
         }
+        // Let open Radix poppers (e.g. DropdownMenu.Portal) handle Escape first
+        // instead of closing the underlying modal dialog.
+        if (
+          isNodeInsideOpenRadixPopper(event.target)
+          || isNodeInsideOpenRadixPopper(document.activeElement)
+        ) {
+          return
+        }
         if (!closeOnEscRef.current) return
         event.preventDefault()
         event.stopPropagation()
@@ -147,7 +172,13 @@ export function useModalDialog<T extends HTMLElement>(
       }
 
       if (event.key !== 'Tab') return
-      if (isNodeInsideOwnedPopover(container, document.activeElement)) return
+      if (
+        isNodeInsideOwnedPopover(container, document.activeElement)
+        || isNodeInsideOpenRadixPopper(document.activeElement)
+        || isNodeInsideOpenRadixPopper(event.target)
+      ) {
+        return
+      }
       const focusables = getFocusableElements(container)
       if (focusables.length === 0) {
         event.preventDefault()
