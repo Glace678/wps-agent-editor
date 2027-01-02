@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { ChevronRight } from 'lucide-react'
 import { FileHoverCard } from './FileHoverCard'
@@ -16,7 +17,8 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
 import { useFileStore } from '@/stores/file.store'
 import type { FileEntry } from '@/types/file'
-import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
+import { createAgentAttachment } from '@/lib/agent-attachments'
+import { startAgentAttachmentPointerDrag } from '@/lib/pointer-drag'
 import { cancelHoverEditorPreload, scheduleHoverEditorPreload } from '@/lightweight-office/utils/editor-preload'
 
 export const FILE_TREE_WINDOW_THRESHOLD = 80
@@ -168,7 +170,6 @@ const FileRow = memo(function FileRow({
         role="treeitem"
         tabIndex={isActiveTabStop ? 0 : -1}
         data-file-tree-index={index}
-        draggable
         data-agent-attachment-path={entry.path}
         className={cn(
           'flex w-full min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1.5 pl-5 text-left text-sm outline-none transition-colors focus-visible:ring-1 focus-visible:ring-primary',
@@ -179,11 +180,17 @@ const FileRow = memo(function FileRow({
         onKeyDown={(event) => onKeyDownRow(index, entry, event)}
         onPointerEnter={() => scheduleHoverEditorPreload(entry.path)}
         onPointerLeave={cancelHoverEditorPreload}
-        onDragStart={(event) => {
-          writeAgentAttachmentDragData(
-            event.dataTransfer,
-            [createAgentAttachment(entry.path, 'browse')],
-          )
+        onPointerDown={(event: ReactPointerEvent<HTMLButtonElement>) => {
+          startAgentAttachmentPointerDrag(event, {
+            getAttachments: () => {
+              try {
+                return [createAgentAttachment(entry.path, 'browse')]
+              } catch (error) {
+                console.warn('[FileTree] Skipping attachment drag without file grant:', error)
+                return []
+              }
+            },
+          })
         }}
       >
         <FileIcon filePath={entry.path} />

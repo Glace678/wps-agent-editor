@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type KeyboardEvent, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
 import type { PptxViewer } from '@aiden0z/pptx-renderer'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { startPointerDrag, type PointerDragHandle } from '@/lib/pointer-drag'
 import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import {
   computeDragAutoScrollDelta,
@@ -72,34 +73,28 @@ export function PresentationSlideNavigator({
   const [dropTarget, setDropTarget] = useState<SlideDropTarget | null>(null)
   const draggingIndexRef = useRef<number | null>(null)
   const dropTargetRef = useRef<SlideDropTarget | null>(null)
-  const dragCancelledRef = useRef(false)
+  const activeDragRef = useRef<PointerDragHandle | null>(null)
   const reorderEnabled = canReorderSlides && slideCount > 1 && Boolean(onMoveSlide)
 
   const clearDragState = useCallback(() => {
     draggingIndexRef.current = null
     dropTargetRef.current = null
+    activeDragRef.current = null
     setDraggingIndex(null)
     setDropTarget(null)
   }, [])
 
   useEffect(() => {
     if (!reorderEnabled) {
-      dragCancelledRef.current = false
+      activeDragRef.current?.cancel()
       clearDragState()
     }
   }, [clearDragState, reorderEnabled, sidebarView])
 
-  useEffect(() => {
-    if (draggingIndex === null) return
-    const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      dragCancelledRef.current = true
-      clearDragState()
-    }
-    window.addEventListener('keydown', onWindowKeyDown, true)
-    return () => window.removeEventListener('keydown', onWindowKeyDown, true)
-  }, [clearDragState, draggingIndex])
+  useEffect(() => () => {
+    activeDragRef.current?.cancel()
+    activeDragRef.current = null
+  }, [])
 
   const autoScrollPanel = useCallback((clientY: number) => {
     const container = sidebarView === 'slides'
@@ -125,78 +120,107 @@ export function PresentationSlideNavigator({
     })
   }, [slideCount])
 
-  const handleItemDragStart = useCallback((index: number, event: ReactDragEvent<HTMLButtonElement>) => {
-    if (!reorderEnabled) {
-      event.preventDefault()
+  const handleItemPointerDown = useCallback((index: number, event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (!reorderEnabled || event.button !== 0) {
       return
     }
-    dragCancelledRef.current = false
-    draggingIndexRef.current = index
-    dropTargetRef.current = null
-    setDraggingIndex(index)
-    setDropTarget(null)
-    try {
-      if (event.dataTransfer) {
-        event.dataTransfer.effectAllowed = 'move'
-        event.dataTransfer.setData('text/plain', String(index))
-      }
-    } catch {
-      /* ignore synthetic or restricted dataTransfer implementations */
-    }
-  }, [reorderEnabled])
+    const label = t('presentationViewer.slideLabel', { number: index + 1 })
+    const handle = startPointerDrag(event, {
+      preview: { label },
+      onStart: () => {
+        if (!reorderEnabled) {
+          return false
+        }
+        draggingIndexRef.current = index
+        dropTargetRef.current = null
+        setDraggingIndex(index)
+        setDropTarget(null)
+        return true
+      },
+      onMove: (state) => {
+        const from = draggingIndexRef.current
+        if (!reorderEnabled || from === null) {
+          return
+        }
+        const container = sidebarView === 'slides'
+          ? scrollContainerRef.current
+          : outlineScrollContainerRef.current
+        if (!container) {
+          return
+        }
+        autoScrollPanel(state.clientY)
+        const containerRect = container.getBoundingClientRect()
+        if (
+          containerRect.width > 0
+          && containerRect.height > 0
+          && (
+            state.clientX < containerRect.left
+            || state.clientX > containerRect.right
+            || state.clientY < containerRect.top
+            || state.clientY > containerRect.bottom
+          )
+        ) {
+          updateDropTarget(from, null)
+          return
+        }
 
-  const handleItemDragOver = useCallback((index: number, event: ReactDragEvent<HTMLButtonElement>) => {
-    const from = draggingIndexRef.current
-    if (!reorderEnabled || from === null || dragCancelledRef.current) return
-    event.preventDefault()
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
-    autoScrollPanel(event.clientY)
-    const rect = event.currentTarget.getBoundingClientRect()
-    const placement = computeDropPlacement(event.clientY, rect.top, rect.height)
-    updateDropTarget(from, { index, placement })
-  }, [autoScrollPanel, reorderEnabled, updateDropTarget])
+        const itemButtons = container.querySelectorAll<HTMLButtonElement>('[data-slide-index]')
+        let firstMeasured: { index: number; top: number } | null = null
+        let lastMeasured: { index: number; bottom: number } | null = null
+        let matchedTarget: SlideDropTarget | null = null
 
-  const handlePanelDragOver = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
-    const from = draggingIndexRef.current
-    if (!reorderEnabled || from === null || dragCancelledRef.current) return
-    event.preventDefault()
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
-    autoScrollPanel(event.clientY)
-    if (event.target === event.currentTarget && slideCount > 0) {
-      updateDropTarget(from, { index: slideCount - 1, placement: 'after' })
-    }
-  }, [autoScrollPanel, reorderEnabled, slideCount, updateDropTarget])
+        for (const button of itemButtons) {
+          const rawIndex = button.getAttribute('data-slide-index')
+          const itemIndex = rawIndex !== null ? Number(rawIndex) : Number.NaN
+          if (!Number.isInteger(itemIndex)) {
+            continue
+          }
+          const rect = button.getBoundingClientRect()
+          if (rect.height <= 0) {
+            continue
+          }
+          if (!firstMeasured || rect.top < firstMeasured.top) {
+            firstMeasured = { index: itemIndex, top: rect.top }
+          }
+          if (!lastMeasured || rect.bottom > lastMeasured.bottom) {
+            lastMeasured = { index: itemIndex, bottom: rect.bottom }
+          }
+          if (state.clientY >= rect.top && state.clientY <= rect.bottom) {
+            const placement = computeDropPlacement(state.clientY, rect.top, rect.height)
+            matchedTarget = { index: itemIndex, placement }
+            break
+          }
+        }
 
-  const handlePanelDragLeave = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
-    if (draggingIndexRef.current === null) return
-    const related = event.relatedTarget
-    if (related instanceof Node && event.currentTarget.contains(related)) return
-    dropTargetRef.current = null
-    setDropTarget(null)
-  }, [])
+        if (!matchedTarget) {
+          if (lastMeasured && state.clientY > lastMeasured.bottom) {
+            matchedTarget = { index: slideCount - 1, placement: 'after' }
+          } else if (firstMeasured && state.clientY < firstMeasured.top) {
+            matchedTarget = { index: 0, placement: 'before' }
+          }
+        }
 
-  const handleDrop = useCallback((event: ReactDragEvent<HTMLElement>) => {
-    const from = draggingIndexRef.current
-    const target = dropTargetRef.current
-    const cancelled = dragCancelledRef.current
-    dragCancelledRef.current = false
-    clearDragState()
-    if (!reorderEnabled || cancelled || from === null || !target) return
-    event.preventDefault()
-    event.stopPropagation()
-    const toIndex = computeMoveTargetIndex(from, target, slideCount)
-    if (toIndex === null) return
-    void onMoveSlide?.(from, toIndex)
-  }, [clearDragState, onMoveSlide, reorderEnabled, slideCount])
-
-  const handleItemDrop = useCallback((_index: number, event: ReactDragEvent<HTMLButtonElement>) => {
-    handleDrop(event)
-  }, [handleDrop])
-
-  const handleDragEnd = useCallback(() => {
-    dragCancelledRef.current = false
-    clearDragState()
-  }, [clearDragState])
+        updateDropTarget(from, matchedTarget)
+      },
+      onDrop: () => {
+        const from = draggingIndexRef.current
+        const target = dropTargetRef.current
+        clearDragState()
+        if (!reorderEnabled || from === null || !target) {
+          return
+        }
+        const toIndex = computeMoveTargetIndex(from, target, slideCount)
+        if (toIndex === null) {
+          return
+        }
+        void onMoveSlide?.(from, toIndex)
+      },
+      onCancel: () => {
+        clearDragState()
+      },
+    })
+    activeDragRef.current = handle
+  }, [autoScrollPanel, clearDragState, onMoveSlide, reorderEnabled, sidebarView, slideCount, t, updateDropTarget])
 
   const syncMountedSlides = useCallback(() => {
     const {
@@ -429,9 +453,6 @@ export function PresentationSlideNavigator({
           role="tabpanel"
           aria-labelledby="presentation-slides-tab"
           data-testid="presentation-thumbnails"
-          onDragOver={handlePanelDragOver}
-          onDragLeave={handlePanelDragLeave}
-          onDrop={handleDrop}
         >
           {viewer
             ? Array.from({ length: slideCount }, (_, index) => (
@@ -445,13 +466,10 @@ export function PresentationSlideNavigator({
                   onSelect={handleSelectSlide}
                   shouldRender={mountedSlides.has(index)}
                   registerElement={registerThumbnailElement}
-                  draggable={reorderEnabled}
+                  reorderable={reorderEnabled}
                   isDragging={draggingIndex === index}
                   dropIndicator={dropTarget?.index === index ? dropTarget.placement : null}
-                  onDragStart={handleItemDragStart}
-                  onDragOver={handleItemDragOver}
-                  onDrop={handleItemDrop}
-                  onDragEnd={handleDragEnd}
+                  onPointerDown={handleItemPointerDown}
                 />
               ))
             : null}
@@ -464,9 +482,6 @@ export function PresentationSlideNavigator({
           role="tabpanel"
           aria-labelledby="presentation-outline-tab"
           data-testid="presentation-outline"
-          onDragOver={handlePanelDragOver}
-          onDragLeave={handlePanelDragLeave}
-          onDrop={handleDrop}
         >
           {Array.from({ length: slideCount }, (_, index) => {
             const slide = presentationOutline[index]
@@ -480,13 +495,10 @@ export function PresentationSlideNavigator({
                 body={slide?.body ?? ''}
                 fallbackTitle={fallbackTitle}
                 onSelect={handleSelectSlide}
-                draggable={reorderEnabled}
+                reorderable={reorderEnabled}
                 isDragging={draggingIndex === index}
                 dropIndicator={dropTarget?.index === index ? dropTarget.placement : null}
-                onDragStart={handleItemDragStart}
-                onDragOver={handleItemDragOver}
-                onDrop={handleItemDrop}
-                onDragEnd={handleDragEnd}
+                onPointerDown={handleItemPointerDown}
               />
             )
           })}

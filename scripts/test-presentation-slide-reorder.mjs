@@ -104,17 +104,15 @@ function createDomEnv() {
   }
 }
 
-function dispatchDragEvent(dom, target, type, init) {
-  const event = new dom.window.Event(type, { bubbles: true, cancelable: true })
-  Object.defineProperty(event, 'clientY', { value: init?.clientY ?? 0 })
-  Object.defineProperty(event, 'relatedTarget', { value: init?.relatedTarget ?? null })
-  Object.defineProperty(event, 'dataTransfer', {
-    value: {
-      effectAllowed: 'none',
-      dropEffect: 'none',
-      setData() {},
-    },
+function dispatchPointerEvent(dom, target, type, init) {
+  const event = new dom.window.MouseEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    button: init?.button ?? 0,
+    clientX: init?.clientX ?? 40,
+    clientY: init?.clientY ?? 0,
   })
+  Object.defineProperty(event, 'pointerId', { value: init?.pointerId ?? 1 })
   target.dispatchEvent(event)
   return event
 }
@@ -163,39 +161,44 @@ async function testNavigatorDragAndDrop() {
       })
     }
 
-    // 1. Thumbnail view drag-and-drop: drag slide 4 (index 3) before slide 2 (index 1) -> (3, 1)
+    // 1. Thumbnail view pointer drag-and-drop: drag slide 4 (index 3) before slide 2 (index 1) -> (3, 1)
     await renderNav('slides', true, 4)
     assert.equal(env.observed.size, 4, 'All 4 thumbnails should be registered with IntersectionObserver')
+    const thumbsPanel = container.querySelector('[data-testid="presentation-thumbnails"]')
+    thumbsPanel.getBoundingClientRect = () => ({
+      top: 0, bottom: 420, left: 0, right: 160, width: 160, height: 420, x: 0, y: 0, toJSON: () => ({}),
+    })
+    for (let i = 0; i < 4; i += 1) {
+      const thumb = container.querySelector(`[data-testid="presentation-thumbnail-${i + 1}"]`)
+      thumb.getBoundingClientRect = () => ({
+        top: i * 100, bottom: (i + 1) * 100, left: 0, right: 150, width: 150, height: 100, x: 0, y: i * 100, toJSON: () => ({}),
+      })
+    }
     const thumb4 = container.querySelector('[data-testid="presentation-thumbnail-4"]')
     const thumb2 = container.querySelector('[data-testid="presentation-thumbnail-2"]')
-    assert.equal(thumb4.draggable, true)
-    thumb2.getBoundingClientRect = () => ({
-      top: 100, bottom: 200, left: 0, right: 150, width: 150, height: 100, x: 0, y: 100, toJSON: () => ({}),
-    })
+    assert.equal(thumb4.getAttribute('draggable'), null, 'HTML5 draggable must be removed')
+    assert.equal(thumb4.getAttribute('data-reorderable'), 'true')
 
     await act(async () => {
-      dispatchDragEvent(env.dom, thumb4, 'dragstart')
+      dispatchPointerEvent(env.dom, thumb4, 'pointerdown', { clientX: 50, clientY: 350 })
+      dispatchPointerEvent(env.dom, env.dom.window, 'pointermove', { clientX: 50, clientY: 120 })
     })
     assert.equal(thumb4.getAttribute('data-dragging'), 'true')
-
-    await act(async () => {
-      dispatchDragEvent(env.dom, thumb2, 'dragover', { clientY: 120 })
-    })
     assert.equal(thumb2.getAttribute('data-drop-indicator'), 'before')
 
     await act(async () => {
-      dispatchDragEvent(env.dom, thumb2, 'drop', { clientY: 120 })
+      dispatchPointerEvent(env.dom, env.dom.window, 'pointerup', { clientX: 50, clientY: 120 })
     })
     assert.deepEqual(moves, [[3, 1]])
     assert.equal(thumb4.getAttribute('data-dragging'), null)
     assert.equal(thumb2.getAttribute('data-drop-indicator'), null)
     assert.equal(env.observed.size, 4, 'IntersectionObserver mappings must not leak during drag')
 
-    // 2. Escape cancels active drag and suppresses subsequent drop
+    // 2. Escape cancels active drag and suppresses subsequent pointerup
     moves.length = 0
     await act(async () => {
-      dispatchDragEvent(env.dom, thumb4, 'dragstart')
-      dispatchDragEvent(env.dom, thumb2, 'dragover', { clientY: 120 })
+      dispatchPointerEvent(env.dom, thumb4, 'pointerdown', { clientX: 50, clientY: 350 })
+      dispatchPointerEvent(env.dom, env.dom.window, 'pointermove', { clientX: 50, clientY: 120 })
     })
     assert.equal(thumb2.getAttribute('data-drop-indicator'), 'before')
     await act(async () => {
@@ -204,33 +207,42 @@ async function testNavigatorDragAndDrop() {
     assert.equal(thumb4.getAttribute('data-dragging'), null)
     assert.equal(thumb2.getAttribute('data-drop-indicator'), null)
     await act(async () => {
-      dispatchDragEvent(env.dom, thumb2, 'drop', { clientY: 120 })
+      dispatchPointerEvent(env.dom, env.dom.window, 'pointerup', { clientX: 50, clientY: 120 })
     })
     assert.deepEqual(moves, [], 'Cancelled drag must not invoke onMoveSlide')
 
-    // 3. Outside drop (dragend without drop inside panel) must not invoke onMoveSlide
+    // 3. Outside drop (pointerup outside panel bounds) must not invoke onMoveSlide
     await act(async () => {
-      dispatchDragEvent(env.dom, thumb4, 'dragstart')
-      dispatchDragEvent(env.dom, thumb2, 'dragover', { clientY: 120 })
-      dispatchDragEvent(env.dom, thumb4, 'dragend')
+      dispatchPointerEvent(env.dom, thumb4, 'pointerdown', { clientX: 50, clientY: 350 })
+      dispatchPointerEvent(env.dom, env.dom.window, 'pointermove', { clientX: 50, clientY: 120 })
+      dispatchPointerEvent(env.dom, env.dom.window, 'pointermove', { clientX: 300, clientY: 120 })
+      dispatchPointerEvent(env.dom, env.dom.window, 'pointerup', { clientX: 300, clientY: 120 })
     })
     assert.deepEqual(moves, [], 'Dropping outside list must not invoke onMoveSlide')
 
-    // 4. Outline view drag-and-drop: drag slide 1 (index 0) after slide 3 (index 2) -> (0, 2)
+    // 4. Outline view pointer drag-and-drop: drag slide 1 (index 0) after slide 3 (index 2) -> (0, 2)
     await renderNav('outline', true, 4)
+    const outlinePanel = container.querySelector('[data-testid="presentation-outline"]')
+    outlinePanel.getBoundingClientRect = () => ({
+      top: 80, bottom: 340, left: 0, right: 160, width: 160, height: 260, x: 0, y: 80, toJSON: () => ({}),
+    })
+    for (let i = 0; i < 4; i += 1) {
+      const item = container.querySelector(`[data-testid="presentation-outline-slide-${i + 1}"]`)
+      item.getBoundingClientRect = () => ({
+        top: 80 + i * 60, bottom: 140 + i * 60, left: 0, right: 150, width: 150, height: 60, x: 0, y: 80 + i * 60, toJSON: () => ({}),
+      })
+    }
     const outline1 = container.querySelector('[data-testid="presentation-outline-slide-1"]')
     const outline3 = container.querySelector('[data-testid="presentation-outline-slide-3"]')
-    assert.equal(outline1.draggable, true)
-    outline3.getBoundingClientRect = () => ({
-      top: 200, bottom: 260, left: 0, right: 150, width: 150, height: 60, x: 0, y: 200, toJSON: () => ({}),
-    })
+    assert.equal(outline1.getAttribute('draggable'), null, 'HTML5 draggable must be removed in outline view')
+    assert.equal(outline1.getAttribute('data-reorderable'), 'true')
     await act(async () => {
-      dispatchDragEvent(env.dom, outline1, 'dragstart')
-      dispatchDragEvent(env.dom, outline3, 'dragover', { clientY: 250 })
+      dispatchPointerEvent(env.dom, outline1, 'pointerdown', { clientX: 50, clientY: 100 })
+      dispatchPointerEvent(env.dom, env.dom.window, 'pointermove', { clientX: 50, clientY: 250 })
     })
     assert.equal(outline3.getAttribute('data-drop-indicator'), 'after')
     await act(async () => {
-      dispatchDragEvent(env.dom, outline3, 'drop', { clientY: 250 })
+      dispatchPointerEvent(env.dom, env.dom.window, 'pointerup', { clientX: 50, clientY: 250 })
     })
     assert.deepEqual(moves, [[0, 2]])
 
@@ -238,11 +250,11 @@ async function testNavigatorDragAndDrop() {
     moves.length = 0
     await renderNav('slides', false, 4)
     const disabledThumb = container.querySelector('[data-testid="presentation-thumbnail-1"]')
-    assert.equal(disabledThumb.draggable, false)
+    assert.equal(disabledThumb.getAttribute('data-reorderable'), null)
 
     await renderNav('slides', true, 1)
     const singleThumb = container.querySelector('[data-testid="presentation-thumbnail-1"]')
-    assert.equal(singleThumb.draggable, false)
+    assert.equal(singleThumb.getAttribute('data-reorderable'), null)
 
     await act(async () => {
       rootInstance.unmount()

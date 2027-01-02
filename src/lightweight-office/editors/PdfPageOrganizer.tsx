@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -11,8 +11,10 @@ import {
 } from 'lucide-react'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { startPointerDrag, type PointerDragHandle } from '@/lib/pointer-drag'
 import { cn } from '@/lib/utils'
 import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
+import { computeDragAutoScrollDelta } from '../utils/presentation-slide-reorder'
 import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
 import { pdfViewSize } from '../pdf/pdf-coordinates'
@@ -170,6 +172,9 @@ export function PdfPageOrganizer({
   const [hiddenRestoreTick, setHiddenRestoreTick] = useState(0)
   const [dragSourceIndex, setDragSourceIndex] = useState<number | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
+  const dragSourceIndexRef = useRef<number | null>(null)
+  const dragOverIndexRef = useRef<number | null>(null)
+  const activeDragRef = useRef<PointerDragHandle | null>(null)
   const [focusedIndex, setFocusedIndex] = useState<number>(() => {
     if (selectedPages.length > 0) return Math.min(Math.max(selectedPages[0]!, 0), Math.max(pages.length - 1, 0))
     return Math.min(Math.max(currentPage - 1, 0), Math.max(pages.length - 1, 0))
@@ -180,6 +185,26 @@ export function PdfPageOrganizer({
     if (pages.length === 0) return
     setFocusedIndex((prev) => Math.min(Math.max(prev, 0), pages.length - 1))
   }, [pages.length])
+
+  const clearCardDragState = useCallback(() => {
+    dragSourceIndexRef.current = null
+    dragOverIndexRef.current = null
+    activeDragRef.current = null
+    setDragSourceIndex(null)
+    setDragOverIndex(null)
+  }, [])
+
+  useEffect(() => {
+    if (!canAssemble || busy) {
+      activeDragRef.current?.cancel()
+      clearCardDragState()
+    }
+  }, [busy, canAssemble, clearCardDragState])
+
+  useEffect(() => () => {
+    activeDragRef.current?.cancel()
+    activeDragRef.current = null
+  }, [])
 
   const cancelScheduledFlush = useCallback(() => {
     const pending = flushPendingRef.current
@@ -624,6 +649,92 @@ export function PdfPageOrganizer({
     onSelectPages([toIndex])
   }
 
+  const handleCardPointerDown = (index: number, pageLabel: string, event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!canAssemble || busy || event.button !== 0) {
+      return
+    }
+    if (typeof Element !== 'undefined' && event.target instanceof Element && event.target.closest('button')) {
+      return
+    }
+    const handle = startPointerDrag(event, {
+      preview: { label: pageLabel },
+      onStart: () => {
+        if (!canAssemble || busy) {
+          return false
+        }
+        dragSourceIndexRef.current = index
+        dragOverIndexRef.current = null
+        setDragSourceIndex(index)
+        setDragOverIndex(null)
+        return true
+      },
+      onMove: (state) => {
+        if (!canAssemble || busy || dragSourceIndexRef.current === null) {
+          return
+        }
+        const list = listRef.current
+        if (list) {
+          const listRect = list.getBoundingClientRect()
+          if (listRect.height > 0) {
+            const delta = computeDragAutoScrollDelta(state.clientY, listRect.top, listRect.bottom)
+            if (delta !== 0) {
+              list.scrollTop += delta
+            }
+          }
+          if (
+            listRect.width > 0
+            && listRect.height > 0
+            && (
+              state.clientX < listRect.left
+              || state.clientX > listRect.right
+              || state.clientY < listRect.top
+              || state.clientY > listRect.bottom
+            )
+          ) {
+            if (dragOverIndexRef.current !== null) {
+              dragOverIndexRef.current = null
+              setDragOverIndex(null)
+            }
+            return
+          }
+        }
+
+        let matchedIndex: number | null = null
+        for (const [cardIndex, cardEl] of cardRefs.current.entries()) {
+          const rect = cardEl.getBoundingClientRect()
+          if (rect.height <= 0) {
+            continue
+          }
+          if (
+            state.clientY >= rect.top
+            && state.clientY <= rect.bottom
+            && (rect.width <= 0 || (state.clientX >= rect.left && state.clientX <= rect.right))
+          ) {
+            matchedIndex = cardIndex
+            break
+          }
+        }
+
+        if (matchedIndex !== dragOverIndexRef.current) {
+          dragOverIndexRef.current = matchedIndex
+          setDragOverIndex(matchedIndex)
+        }
+      },
+      onDrop: () => {
+        const source = dragSourceIndexRef.current
+        const target = dragOverIndexRef.current
+        clearCardDragState()
+        if (source !== null && target !== null && source !== target) {
+          movePage(source, target)
+        }
+      },
+      onCancel: () => {
+        clearCardDragState()
+      },
+    })
+    activeDragRef.current = handle
+  }
+
   return (
     <aside
       data-testid="pdf-page-organizer"
@@ -732,43 +843,13 @@ export function PdfPageOrganizer({
               data-organizer-page-index={index}
               data-testid={`pdf-organizer-page-${index + 1}`}
               data-selected={isSelected ? 'true' : 'false'}
+              data-dragging={dragSourceIndex === index ? 'true' : undefined}
+              data-drop-target={dragOverIndex === index ? 'true' : undefined}
               style={{
                 contentVisibility: 'auto',
                 containIntrinsicSize: `184px ${intrinsicHeight}px`,
               }}
-              draggable={canAssemble && !busy}
-              onDragStart={(event) => {
-                if (!canAssemble || busy) {
-                  return
-                }
-                setDragSourceIndex(index)
-                event.dataTransfer.effectAllowed = 'move'
-                event.dataTransfer.setData('text/plain', String(index))
-              }}
-              onDragOver={(event) => {
-                if (!canAssemble || busy || dragSourceIndex === null) {
-                  return
-                }
-                event.preventDefault()
-                event.dataTransfer.dropEffect = 'move'
-                if (dragOverIndex !== index) setDragOverIndex(index)
-              }}
-              onDragLeave={() => {
-                if (dragOverIndex === index) setDragOverIndex(null)
-              }}
-              onDrop={(event) => {
-                event.preventDefault()
-                const source = dragSourceIndex
-                setDragSourceIndex(null)
-                setDragOverIndex(null)
-                if (source !== null && source !== index) {
-                  movePage(source, index)
-                }
-              }}
-              onDragEnd={() => {
-                setDragSourceIndex(null)
-                setDragOverIndex(null)
-              }}
+              onPointerDown={(event) => handleCardPointerDown(index, pageLabel, event)}
               onClick={(event) => handleCardClick(index, event)}
               className={cn(
                 'group relative cursor-pointer rounded-md border p-2 transition-colors',

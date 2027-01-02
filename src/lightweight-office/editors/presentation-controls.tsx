@@ -1,6 +1,6 @@
 import { PptxViewer, type SlideHandle } from '@aiden0z/pptx-renderer'
 import { Presentation } from 'lucide-react'
-import { memo, useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import type { SlideDropPlacement } from '../utils/presentation-slide-reorder'
@@ -34,13 +34,10 @@ export const SlideThumbnail = memo(function SlideThumbnail({
   onSelect,
   shouldRender = true,
   registerElement,
-  draggable = false,
+  reorderable = false,
   isDragging = false,
   dropIndicator = null,
-  onDragStart,
-  onDragOver,
-  onDrop,
-  onDragEnd,
+  onPointerDown,
 }: {
   viewer: PptxViewer
   index: number
@@ -50,13 +47,10 @@ export const SlideThumbnail = memo(function SlideThumbnail({
   onSelect: (index: number) => void
   shouldRender?: boolean
   registerElement?: (index: number, element: HTMLButtonElement | null) => void
-  draggable?: boolean
+  reorderable?: boolean
   isDragging?: boolean
   dropIndicator?: SlideDropPlacement | null
-  onDragStart?: (index: number, event: ReactDragEvent<HTMLButtonElement>) => void
-  onDragOver?: (index: number, event: ReactDragEvent<HTMLButtonElement>) => void
-  onDrop?: (index: number, event: ReactDragEvent<HTMLButtonElement>) => void
-  onDragEnd?: () => void
+  onPointerDown?: (index: number, event: ReactPointerEvent<HTMLButtonElement>) => void
 }) {
   const itemRef = useRef<HTMLButtonElement | null>(null)
   const hostRef = useRef<HTMLSpanElement>(null)
@@ -122,13 +116,12 @@ export const SlideThumbnail = memo(function SlideThumbnail({
     <button
       ref={setButtonRef}
       type="button"
-      draggable={draggable}
       className={cn(
         'presentation-thumbnail group relative flex w-full items-start gap-1 border-l-2 py-2 pl-0.5 pr-1.5 text-left',
         active
           ? 'border-[#d24726] bg-black/[0.06] dark:bg-white/[0.07]'
           : 'border-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.05]',
-        draggable && 'presentation-slide-item--draggable',
+        reorderable && 'presentation-slide-item--draggable',
         isDragging && 'presentation-slide-item--dragging',
         dropIndicator === 'before' && 'presentation-slide-item--drop-before',
         dropIndicator === 'after' && 'presentation-slide-item--drop-after',
@@ -136,13 +129,12 @@ export const SlideThumbnail = memo(function SlideThumbnail({
       aria-current={active ? 'page' : undefined}
       aria-label={label}
       data-testid={`presentation-thumbnail-${index + 1}`}
+      data-slide-index={index}
+      data-reorderable={reorderable ? 'true' : undefined}
       data-dragging={isDragging ? 'true' : undefined}
       data-drop-indicator={dropIndicator ?? undefined}
       onClick={() => onSelect(index)}
-      onDragStart={draggable && onDragStart ? (event) => onDragStart(index, event) : undefined}
-      onDragOver={onDragOver ? (event) => onDragOver(index, event) : undefined}
-      onDrop={onDrop ? (event) => onDrop(index, event) : undefined}
-      onDragEnd={onDragEnd}
+      onPointerDown={reorderable && onPointerDown ? (event) => onPointerDown(index, event) : undefined}
     >
       <span className="w-[18px] shrink-0 pt-1 text-right text-[10px] tabular-nums text-muted-foreground">
         {index + 1}
@@ -173,13 +165,10 @@ export function SlideOutlineItem({
   body,
   fallbackTitle,
   onSelect,
-  draggable = false,
+  reorderable = false,
   isDragging = false,
   dropIndicator = null,
-  onDragStart,
-  onDragOver,
-  onDrop,
-  onDragEnd,
+  onPointerDown,
 }: {
   index: number
   active: boolean
@@ -187,13 +176,10 @@ export function SlideOutlineItem({
   body: string
   fallbackTitle: string
   onSelect: (index: number) => void
-  draggable?: boolean
+  reorderable?: boolean
   isDragging?: boolean
   dropIndicator?: SlideDropPlacement | null
-  onDragStart?: (index: number, event: ReactDragEvent<HTMLButtonElement>) => void
-  onDragOver?: (index: number, event: ReactDragEvent<HTMLButtonElement>) => void
-  onDrop?: (index: number, event: ReactDragEvent<HTMLButtonElement>) => void
-  onDragEnd?: () => void
+  onPointerDown?: (index: number, event: ReactPointerEvent<HTMLButtonElement>) => void
 }) {
   const itemRef = useRef<HTMLButtonElement>(null)
 
@@ -205,11 +191,10 @@ export function SlideOutlineItem({
     <button
       ref={itemRef}
       type="button"
-      draggable={draggable}
       className={cn(
         'presentation-outline-item relative flex w-full items-start text-left',
         active && 'presentation-outline-item--active',
-        draggable && 'presentation-slide-item--draggable',
+        reorderable && 'presentation-slide-item--draggable',
         isDragging && 'presentation-slide-item--dragging',
         dropIndicator === 'before' && 'presentation-slide-item--drop-before',
         dropIndicator === 'after' && 'presentation-slide-item--drop-after',
@@ -217,13 +202,12 @@ export function SlideOutlineItem({
       aria-current={active ? 'page' : undefined}
       aria-label={title ? `${fallbackTitle}: ${title}` : fallbackTitle}
       data-testid={`presentation-outline-slide-${index + 1}`}
+      data-slide-index={index}
+      data-reorderable={reorderable ? 'true' : undefined}
       data-dragging={isDragging ? 'true' : undefined}
       data-drop-indicator={dropIndicator ?? undefined}
       onClick={() => onSelect(index)}
-      onDragStart={draggable && onDragStart ? (event) => onDragStart(index, event) : undefined}
-      onDragOver={onDragOver ? (event) => onDragOver(index, event) : undefined}
-      onDrop={onDrop ? (event) => onDrop(index, event) : undefined}
-      onDragEnd={onDragEnd}
+      onPointerDown={reorderable && onPointerDown ? (event) => onPointerDown(index, event) : undefined}
     >
       <span className="presentation-outline-number" aria-hidden="true">{index + 1}</span>
       <span className="min-w-0 flex-1">

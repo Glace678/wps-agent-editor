@@ -7,8 +7,8 @@ import {
   useEffect,
   useRef,
   useState,
-  type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { Check, Clock, MoreHorizontal } from 'lucide-react'
 import { cn, formatDate } from '@/lib/utils'
@@ -19,7 +19,8 @@ import { FILE_LIST_ROW_HOVER_BORDER } from './file-list-row-styles'
 import { isOpenInEditor, resolveFileMutationErrorKey } from './file-mutation-guard'
 import { RecentFileContextMenu, type RecentFileMenuAction } from './RecentFileContextMenu'
 import type { FileStatInfo, RecentFile } from '@/types/file'
-import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
+import { createAgentAttachment } from '@/lib/agent-attachments'
+import { startAgentAttachmentPointerDrag } from '@/lib/pointer-drag'
 import { cancelHoverEditorPreload, scheduleHoverEditorPreload } from '@/lightweight-office/utils/editor-preload'
 
 type RecentFileDialogsModule = typeof import('./RecentFileDialogs')
@@ -66,7 +67,7 @@ interface RecentFileRowProps {
   onNavigateRow: (index: number, key: 'ArrowUp' | 'ArrowDown' | 'Home' | 'End') => void
   onContextMenu: (event: ReactMouseEvent<HTMLDivElement>, file: RecentFile) => void
   onOpenContextMenuAtElement: (element: HTMLElement, file: RecentFile) => void
-  onDragStart: (event: ReactDragEvent<HTMLDivElement>, file: RecentFile) => void
+  onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, file: RecentFile) => void
 }
 
 const RecentFileRow = memo(function RecentFileRow({
@@ -83,13 +84,12 @@ const RecentFileRow = memo(function RecentFileRow({
   onNavigateRow,
   onContextMenu,
   onOpenContextMenuAtElement,
-  onDragStart,
+  onPointerDown,
 }: RecentFileRowProps) {
   return (
     <div
       data-recent-file-index={index}
       data-agent-attachment-path={file.path}
-      draggable
       role="option"
       aria-selected={isSelected}
       tabIndex={isActiveTabStop ? 0 : -1}
@@ -104,7 +104,7 @@ const RecentFileRow = memo(function RecentFileRow({
       }}
       onPointerEnter={() => scheduleHoverEditorPreload(file.path)}
       onPointerLeave={cancelHoverEditorPreload}
-      onDragStart={(event) => onDragStart(event, file)}
+      onPointerDown={(event) => onPointerDown(event, file)}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return
         if (event.key === 'Enter') {
@@ -287,15 +287,24 @@ export const RecentFiles = memo(function RecentFiles({
     })
   }, [])
 
-  const handleDragStart = useCallback((event: ReactDragEvent<HTMLDivElement>, file: RecentFile) => {
-    const currentSelected = selectedPathsRef.current
-    const selected = currentSelected.has(file.path)
-      ? filesRef.current.filter((candidate) => currentSelected.has(candidate.path))
-      : [file]
-    writeAgentAttachmentDragData(
-      event.dataTransfer,
-      selected.map((candidate) => createAgentAttachment(candidate.path, 'recent')),
-    )
+  const handleRowPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>, file: RecentFile) => {
+    startAgentAttachmentPointerDrag(event, {
+      getAttachments: () => {
+        const currentSelected = selectedPathsRef.current
+        const selected = currentSelected.has(file.path)
+          ? filesRef.current.filter((candidate) => currentSelected.has(candidate.path))
+          : [file]
+        const attachments = []
+        for (const candidate of selected) {
+          try {
+            attachments.push(createAgentAttachment(candidate.path, 'recent'))
+          } catch (error) {
+            console.warn('[RecentFiles] Skipping attachment drag without file grant:', error)
+          }
+        }
+        return attachments
+      },
+    })
   }, [])
 
   const showError = useCallback((message: string) => {
@@ -461,7 +470,7 @@ export const RecentFiles = memo(function RecentFiles({
           onNavigateRow={handleNavigateRow}
           onContextMenu={handleContextMenu}
           onOpenContextMenuAtElement={handleOpenContextMenuAtElement}
-          onDragStart={handleDragStart}
+          onPointerDown={handleRowPointerDown}
         />
       ))}
 
